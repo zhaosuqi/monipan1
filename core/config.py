@@ -286,6 +286,9 @@ class Config:
         self.ROUND_LEVEL_DEV_RATIO = float(os.getenv('ROUND_LEVEL_DEV_RATIO', '0'))
         self.ROUND_LEVEL_SINGLE_SIDE = os.getenv('ROUND_LEVEL_SINGLE_SIDE', 'true').lower() in ('1', 'true', 'yes')
 
+        # 15m ATR14 / 当前1m收盘价上限（0.01=1%），<=0关闭；启用后数据无效时不开仓
+        self.ATR14_15M_CLOSE_RATIO_LIMIT = float(os.getenv('ATR14_15M_CLOSE_RATIO_LIMIT', '0'))
+
         # 4H特殊参数
         self.HIST4_EXTREME_LIMIT = float(os.getenv('HIST4_EXTREME_LIMIT', '9999'))
         self.HIST4_NEUTRAL_BAND = float(os.getenv('HIST4_NEUTRAL_BAND', '0'))

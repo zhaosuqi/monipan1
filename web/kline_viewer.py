@@ -944,6 +944,9 @@ def api_config():
                 '关口偏差比例': p.get('round_level_dev_ratio', 0.0),
                 '单边受限': p.get('round_level_single_side', True),
             },
+            'ATR波动率过滤': {
+                '15m ATR14/收盘价上限': p.get('atr14_15m_close_ratio_limit', 0.0),
+            },
             'T1参数': {
                 'T0_HIST变化': p.get('t1_t0_hist_change', 15),
                 'T0_DIF变化': p.get('t1_t0_dif_change', 15),

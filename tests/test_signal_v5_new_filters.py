@@ -13,6 +13,7 @@ import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -23,10 +24,12 @@ if str(PROJECT_ROOT) not in sys.path:
 from core.config import config
 from signal_module.signal_calculator import (
     SignalCalculator,
+    _attach_current_atr14,
     _build_func_price_change_checks,
     _build_linear_safe_range_checks,
     _find_safe_range_anchor,
     _pass_safe_range,
+    precompute_atr14_15m,
     price_change_limit,
     round_level_block,
 )
@@ -63,6 +66,7 @@ def _permissive_config(monkeypatch):
     monkeypatch.setattr(config, "ROUND_LEVEL_STEP", 10000)
     monkeypatch.setattr(config, "ROUND_LEVEL_DEV_RATIO", 0.0)
     monkeypatch.setattr(config, "ROUND_LEVEL_SINGLE_SIDE", True)
+    monkeypatch.setattr(config, "ATR14_15M_CLOSE_RATIO_LIMIT", 0.0)
     for suffix in ("", "_B", "_C"):
         monkeypatch.setattr(config, f"SAFE_RANGE_WINDOW_HOURS{suffix}", 0.0)
         monkeypatch.setattr(config, f"SAFE_RANGE_SWING_RATIO{suffix}", 0.0)
@@ -566,6 +570,142 @@ def test_enable_ma5_ma10_no_longer_blocks(monkeypatch):
     assert ok is True
 
 
+# ==================== 15m ATR14 / 当前收盘价 ====================
+
+def _atr_test_frame():
+    tr_values = np.arange(1.0, 16.0)
+    return pd.DataFrame({
+        "open_time": pd.date_range("2026-01-01", periods=15, freq="15min", tz="UTC"),
+        "high": 100.0 + tr_values,
+        "low": 100.0,
+        "close": 100.0,
+    })
+
+
+def test_atr14_uses_sma14_and_wall_clock_buckets():
+    source = _atr_test_frame()
+
+    result = precompute_atr14_15m(source)
+
+    assert result.loc[:12, "atr14_15m"].isna().all()
+    assert result.loc[13, "atr14_15m"] == pytest.approx(np.mean(np.arange(1.0, 15.0)))
+    assert result.loc[14, "atr14_15m"] == pytest.approx(np.mean(np.arange(2.0, 16.0)))
+
+    # 去掉首行后仍有足够历史，相同时间的结果不随DataFrame行号改变。
+    sliced = precompute_atr14_15m(source.iloc[1:])
+    assert sliced.iloc[-1]["atr14_15m"] == pytest.approx(result.loc[14, "atr14_15m"])
+
+
+def test_atr14_ratio_uses_current_1m_close():
+    source = _atr_test_frame()
+    source.loc[14, ["high", "low", "close"]] = [120.0, 100.0, 120.0]
+
+    result = precompute_atr14_15m(source)
+
+    expected_atr = (np.arange(2.0, 15.0).sum() + 20.0) / 14.0
+    assert result.loc[14, "atr14_15m"] == pytest.approx(expected_atr)
+    assert result.loc[14, "atr14_15m_close_ratio"] == pytest.approx(expected_atr / 120.0)
+
+
+def test_atr14_forming_15m_bar_has_no_lookahead():
+    start = pd.Timestamp("2026-01-01", tz="UTC")
+    times = list(pd.date_range(start, periods=14, freq="15min"))
+    times.extend([start + pd.Timedelta(minutes=210), start + pd.Timedelta(minutes=211)])
+    source = pd.DataFrame({
+        "open_time": times,
+        "high": [101.0] * 15 + [200.0],
+        "low": 100.0,
+        "close": 100.0,
+    })
+
+    full = precompute_atr14_15m(source)
+    prefix = precompute_atr14_15m(source.iloc[:-1])
+
+    assert full.loc[14, "atr14_15m"] == pytest.approx(1.0)
+    assert prefix.loc[14, "atr14_15m"] == pytest.approx(full.loc[14, "atr14_15m"])
+    assert full.loc[15, "atr14_15m"] == pytest.approx((13.0 + 100.0) / 14.0)
+
+
+def test_atr14_invalid_ohlc_produces_unavailable_ratio():
+    source = _atr_test_frame()
+    source.loc[14, "close"] = 0.0
+    result = precompute_atr14_15m(source)
+    assert np.isnan(result.loc[14, "atr14_15m_close_ratio"])
+
+    source = _atr_test_frame()
+    source.loc[14, "high"] = np.inf
+    result = precompute_atr14_15m(source)
+    assert np.isnan(result.loc[14, "atr14_15m"])
+
+
+def test_attach_current_atr14_uses_history_plus_current_row():
+    source = _atr_test_frame()
+    history = source.iloc[:-1].to_dict("records")
+    row = source.iloc[-1].to_dict()
+
+    _attach_current_atr14(history, row)
+
+    expected = precompute_atr14_15m(source).iloc[-1]
+    assert row["atr14_15m"] == pytest.approx(expected["atr14_15m"])
+    assert row["atr14_15m_close_ratio"] == pytest.approx(expected["atr14_15m_close_ratio"])
+
+
+def _atr_signal_row(ratio=None, close=10000.0, include_atr=True):
+    row = _row(close, close + 1.0, close - 1.0)
+    if include_atr:
+        row["atr14_15m"] = ratio * close if ratio is not None else None
+        row["atr14_15m_close_ratio"] = ratio
+    return row
+
+
+def _run_atr_signal(side, row):
+    calc = _make_calc()
+    if side == "long":
+        return calc._check_long_signal(*_long_args(row, []))[0]
+    return calc._check_short_signal(*_short_args(row, []))[0]
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_atr14_ratio_above_limit_blocks_open(monkeypatch, side):
+    _permissive_config(monkeypatch)
+    monkeypatch.setattr(config, "ATR14_15M_CLOSE_RATIO_LIMIT", 0.01)
+
+    assert _run_atr_signal(side, _atr_signal_row(ratio=0.0101)) is False
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_atr14_ratio_equal_to_or_below_limit_allows_open(monkeypatch, side):
+    _permissive_config(monkeypatch)
+    monkeypatch.setattr(config, "ATR14_15M_CLOSE_RATIO_LIMIT", 0.01)
+
+    for ratio in (0.01, 0.009):
+        assert _run_atr_signal(side, _atr_signal_row(ratio=ratio)) is True
+
+
+@pytest.mark.parametrize("limit", [0, -0.1])
+def test_atr14_disabled_does_not_require_columns(monkeypatch, limit):
+    _permissive_config(monkeypatch)
+    monkeypatch.setattr(config, "ATR14_15M_CLOSE_RATIO_LIMIT", limit)
+
+    assert _run_atr_signal("long", _atr_signal_row(include_atr=False)) is True
+
+
+@pytest.mark.parametrize("ratio", [np.nan, np.inf, -0.01, None])
+def test_atr14_invalid_ratio_blocks_when_enabled(monkeypatch, ratio):
+    _permissive_config(monkeypatch)
+    monkeypatch.setattr(config, "ATR14_15M_CLOSE_RATIO_LIMIT", 0.01)
+
+    assert _run_atr_signal("long", _atr_signal_row(ratio=ratio)) is False
+
+
+def test_atr14_missing_ratio_and_invalid_close_block_when_enabled(monkeypatch):
+    _permissive_config(monkeypatch)
+    monkeypatch.setattr(config, "ATR14_15M_CLOSE_RATIO_LIMIT", 0.01)
+
+    assert _run_atr_signal("long", _atr_signal_row(include_atr=False)) is False
+    assert _run_atr_signal("short", _atr_signal_row(ratio=0.005, close=0.0)) is False
+
+
 # ==================== 参数导出 ====================
 
 def test_get_signal_params_exports_new_keys():
@@ -583,6 +723,7 @@ def test_get_signal_params_exports_new_keys():
         "price_change_mode", "price_change_func_window_min",
         "price_change_func_window_max", "price_change_func_steps",
         "round_level_step", "round_level_dev_ratio", "round_level_single_side",
+        "atr14_15m_close_ratio_limit",
     ):
         assert key in params, f"缺少导出参数: {key}"
 
@@ -601,5 +742,6 @@ def test_trade_params_template_contains_new_filter_inputs():
         "round_level_step",
         "round_level_dev_ratio",
         "round_level_single_side",
+        "atr14_15m_close_ratio_limit",
     ):
         assert f'name="{input_name}"' in template

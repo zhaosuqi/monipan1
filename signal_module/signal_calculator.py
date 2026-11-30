@@ -244,6 +244,139 @@ def _pass_round_level(row: Dict, side_text: str) -> bool:
     return False
 
 
+def precompute_atr14_15m(df, period=14):
+    """按墙钟15m K线计算 SMA(TR, 14)，并因果对齐到每根1m K线。
+
+    当前15m K线只累计到当前1m行；ATR使用此前13根已完成15m K线的TR
+    与当前forming TR。分母为当前1m收盘价，不使用后续分钟数据。
+    """
+    result = df.copy().reset_index(drop=True)
+    result["atr14_15m"] = np.nan
+    result["atr14_15m_close_ratio"] = np.nan
+    required = {"open_time", "high", "low", "close"}
+    if period < 2 or result.empty or not required.issubset(result.columns):
+        return result
+
+    result["_atr_open_time"] = pd.to_datetime(result["open_time"], errors="coerce", utc=True)
+    result = result.sort_values("_atr_open_time", kind="mergesort").reset_index(drop=True)
+    for column in ("high", "low", "close"):
+        result[f"_atr_{column}"] = pd.to_numeric(result[column], errors="coerce")
+
+    finite_ohlc = (
+        np.isfinite(result["_atr_high"])
+        & np.isfinite(result["_atr_low"])
+        & np.isfinite(result["_atr_close"])
+    )
+    result["_atr_valid"] = (
+        result["_atr_open_time"].notna()
+        & finite_ohlc
+        & (result["_atr_high"] >= result["_atr_low"])
+        & (result["_atr_low"] > 0)
+        & (result["_atr_close"] > 0)
+    )
+    result["_atr_bucket"] = result["_atr_open_time"].dt.floor("15min")
+
+    bars = result.groupby("_atr_bucket", sort=True).agg(
+        high=("_atr_high", "max"),
+        low=("_atr_low", "min"),
+        close=("_atr_close", "last"),
+        valid=("_atr_valid", "all"),
+    )
+    bars["valid"] = bars["valid"].astype(bool)
+    bars.loc[~bars["valid"], ["high", "low", "close"]] = np.nan
+    bars["prev_close"] = bars["close"].shift(1)
+    tr = pd.concat(
+        [
+            bars["high"] - bars["low"],
+            (bars["high"] - bars["prev_close"]).abs(),
+            (bars["low"] - bars["prev_close"]).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    # 首根15m K线允许用high-low；后续K线缺前收盘时TR不可用。
+    missing_previous_close = bars["prev_close"].isna() & pd.Series(
+        np.arange(len(bars)) > 0, index=bars.index
+    )
+    tr[missing_previous_close] = np.nan
+    bars["tr"] = tr
+    bars["previous_tr_sum"] = bars["tr"].rolling(
+        period - 1, min_periods=period - 1
+    ).sum().shift(1)
+
+    grouped = result.groupby("_atr_bucket", sort=False)
+    cumulative_high = grouped["_atr_high"].cummax()
+    cumulative_low = grouped["_atr_low"].cummin()
+    previous_close = result["_atr_bucket"].map(bars["prev_close"])
+    forming_tr = pd.concat(
+        [
+            cumulative_high - cumulative_low,
+            (cumulative_high - previous_close).abs(),
+            (cumulative_low - previous_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    previous_tr_sum = result["_atr_bucket"].map(bars["previous_tr_sum"])
+    forming_valid = grouped["_atr_valid"].cumprod().astype(bool)
+    atr = (previous_tr_sum + forming_tr) / float(period)
+    valid_atr = forming_valid & np.isfinite(previous_tr_sum) & np.isfinite(forming_tr)
+    result["atr14_15m"] = atr.where(valid_atr)
+    ratio = result["atr14_15m"] / result["_atr_close"]
+    result["atr14_15m_close_ratio"] = ratio.where(
+        valid_atr & (result["_atr_close"] > 0) & np.isfinite(ratio)
+    )
+
+    helper_columns = [column for column in result.columns if column.startswith("_atr_")]
+    return result.drop(columns=helper_columns)
+
+
+def _get_atr14_close_ratio_limit():
+    try:
+        limit = float(getattr(config, "ATR14_15M_CLOSE_RATIO_LIMIT", 0.0))
+    except Exception:
+        return 0.0
+    return limit if np.isfinite(limit) and limit > 0 else 0.0
+
+
+def _attach_current_atr14(history_rows, row):
+    """只用最近240根1m K线计算当前ATR，避免每分钟扫描全部历史。"""
+    source_rows = list((history_rows or [])[-239:]) + [row]
+    calculated = precompute_atr14_15m(pd.DataFrame(source_rows))
+    latest = calculated.iloc[-1]
+    row["atr14_15m"] = latest["atr14_15m"]
+    row["atr14_15m_close_ratio"] = latest["atr14_15m_close_ratio"]
+
+
+def _pass_atr14_close_ratio(row: Dict, side_text: str) -> bool:
+    """15m ATR14/当前1m收盘价超过上限时禁止开仓。"""
+    limit = _get_atr14_close_ratio_limit()
+    if limit <= 0:
+        return True
+    try:
+        atr = float(row.get("atr14_15m", np.nan))
+        close = float(row.get("close", np.nan))
+        ratio = float(row.get("atr14_15m_close_ratio", np.nan))
+    except Exception:
+        atr = close = ratio = np.nan
+    if (
+        not all(np.isfinite(value) for value in (atr, close, ratio))
+        or atr < 0
+        or close <= 0
+        or ratio < 0
+    ):
+        logger.debug(
+            "DEBUG: 跳过%s开仓 due to invalid 15m ATR14 at %s, atr14=%s, close=%s, ratio=%s, limit=%s",
+            side_text, row.get("close_time"), atr, close, ratio, limit,
+        )
+        return False
+    if ratio > limit:
+        logger.debug(
+            "DEBUG: 跳过%s开仓 due to 15m ATR14/close at %s, atr14=%s, close=%s, ratio=%s > limit=%s",
+            side_text, row.get("close_time"), atr, close, ratio, limit,
+        )
+        return False
+    return True
+
+
 @dataclass
 class Signal:
     """交易信号"""
@@ -388,6 +521,7 @@ class SignalCalculator:
             'hist1d_mean', 'dif1d_mean', 'dea1d_mean',
             'hist1d_mean_2', 'dif1d_mean_2', 'dea1d_mean_2',
             'vol_ma5', 'vol_ma10',
+            'atr14_15m', 'atr14_15m_close_ratio',
         ]
         return {
             key: row.get(key)
@@ -448,6 +582,8 @@ class SignalCalculator:
         """
         # 提取指标
         row = indicators
+        if _get_atr14_close_ratio_limit() > 0:
+            _attach_current_atr14(row_list, row)
         # self.logger.info(f"计算开仓信号,指标数据: {row}")
         self._sync_rolling_windows_from_config()
 
@@ -1066,6 +1202,10 @@ class SignalCalculator:
             is_long = False
             reasons.append("整数关口过滤未通过")
 
+        if is_long and not _pass_atr14_close_ratio(row, "多头"):
+            is_long = False
+            reasons.append("15m ATR14波动率过滤未通过")
+
         # 对齐 V5.0：成交量 MA5/MA10 过滤已停用（注释保留，与 macd_refactor.py 一致）
         # if is_long and config.ENABLE_MA5_MA10 and row.get('vol_ma5') is not None and row.get('vol_ma10') is not None:
         #     if row.get('vol_ma5') < row.get('vol_ma10'):
@@ -1489,6 +1629,10 @@ class SignalCalculator:
             is_short = False
             reasons.append("整数关口过滤未通过")
 
+        if is_short and not _pass_atr14_close_ratio(row, "空头"):
+            is_short = False
+            reasons.append("15m ATR14波动率过滤未通过")
+
         # 对齐 V5.0：成交量 MA5/MA10 过滤已停用（注释保留，与 macd_refactor.py 一致）
         # if is_short and config.ENABLE_MA5_MA10 and row.get('vol_ma5') is not None and row.get('vol_ma10') is not None:
         #     if row.get('vol_ma5') < row.get('vol_ma10'):
@@ -1688,6 +1832,9 @@ class SignalCalculator:
             'round_level_step': config.ROUND_LEVEL_STEP,
             'round_level_dev_ratio': config.ROUND_LEVEL_DEV_RATIO,
             'round_level_single_side': config.ROUND_LEVEL_SINGLE_SIDE,
+
+            # ===== 15m ATR14波动率过滤 =====
+            'atr14_15m_close_ratio_limit': getattr(config, 'ATR14_15M_CLOSE_RATIO_LIMIT', 0.0),
 
             # ===== 止盈止损 =====
             'stop_loss_points': config.STOP_LOSS_POINTS,

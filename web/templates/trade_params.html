@@ -642,6 +642,10 @@
                 <label class="form-label small mb-0">整数关口单边受限(true/false)</label>
                 <input name="round_level_single_side" class="form-control form-control-sm" value="{{ defaults.get('round_level_single_side', True) }}" />
               </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">15m ATR14/当前收盘价上限(0=关闭)</label>
+                <input name="atr14_15m_close_ratio_limit" class="form-control form-control-sm" value="{{ defaults.get('atr14_15m_close_ratio_limit', 0.0) }}" />
+              </div>
                <!-- <div class="col-md-4">
                 <label class="form-label small mb-0">开仓: 4H整点+()分钟不开仓</label>
                 <input name="mask_4h" class="form-control form-control-sm" value="{{ defaults.mask_4h }}" />

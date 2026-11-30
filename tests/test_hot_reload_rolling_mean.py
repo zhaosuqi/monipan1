@@ -73,6 +73,7 @@ def test_hot_reload_updates_new_entry_filter_params(monkeypatch):
         "round_level_step": 5000,
         "round_level_dev_ratio": 0.004,
         "round_level_single_side": False,
+        "atr14_15m_close_ratio_limit": 0.0125,
         "safe_range_mode": "linear",
         "safe_range_linear_hours": 80,
         "safe_range_linear_a": 1600.0,
