@@ -246,6 +246,12 @@ class Config:
         self.PRICE_CHANGE_FUNC_WINDOW_MIN = int(os.getenv('PRICE_CHANGE_FUNC_WINDOW_MIN', '5'))
         self.PRICE_CHANGE_FUNC_WINDOW_MAX = int(os.getenv('PRICE_CHANGE_FUNC_WINDOW_MAX', '20'))
         self.PRICE_CHANGE_FUNC_STEPS = int(os.getenv('PRICE_CHANGE_FUNC_STEPS', '10'))
+        # 函数模式下价格变化阈值的计算表达式（可用变量: window_size；可用函数: log）
+        # 仅允许 数字 / window_size / + - * / ** / 括号 / log，保存时做 AST 白名单校验
+        self.PRICE_CHANGE_FUNC_EXPRESSION = os.getenv(
+            'PRICE_CHANGE_FUNC_EXPRESSION',
+            '0.003584 * window_size ** 0.261502 * log(window_size) ** 0.808209',
+        )
         self.M_PRICE_CHANGE = float(os.getenv('M_PRICE_CHANGE', '0.0025'))
         self.M_PRICE_CHANGE_MINUTES = int(os.getenv('M_PRICE_CHANGE_MINUTES', '1'))    # A组回溯分钟数，1=前一分钟，2=前两分钟，以此类推
         self.M_PRICE_CHANGE_B = float(os.getenv('M_PRICE_CHANGE_B', '0.013'))        # B组: 分钟前后价格变化率，防止插针。
@@ -289,6 +295,31 @@ class Config:
         # 15m ATR14 / 当前1m收盘价上限（0.01=1%），<=0关闭；启用后数据无效时不开仓
         self.ATR14_15M_CLOSE_RATIO_LIMIT = float(os.getenv('ATR14_15M_CLOSE_RATIO_LIMIT', '0'))
 
+        # ===== 开仓叠加过滤（移植自 bigtree overlay_entries_pass / range_volume_filter_pass）=====
+        # BB: 典型价格偏离带内的成交量占比过滤
+        self.BB_ENABLED = os.getenv('BB_ENABLED', 'false').lower() in ('1', 'true', 'yes')
+        self.BB_MINUTES = int(os.getenv('BB_MINUTES', '1440'))
+        self.BB_BAND = float(os.getenv('BB_BAND', '0.01'))
+        self.BB_CAP = float(os.getenv('BB_CAP', '0.29'))
+
+        # CCC: 相邻量能腿过滤
+        self.CCC_ENABLED = os.getenv('CCC_ENABLED', 'false').lower() in ('1', 'true', 'yes')
+        self.CCC_DAY_MINUTES = int(os.getenv('CCC_DAY_MINUTES', '1800'))
+        self.CCC_MINUTES = int(os.getenv('CCC_MINUTES', '15'))
+        self.CCC_POSITION = float(os.getenv('CCC_POSITION', '0.95'))
+        self.CCC_VOLUME = float(os.getenv('CCC_VOLUME', '1.25'))
+        self.CCC_PROGRESS = float(os.getenv('CCC_PROGRESS', '0.75'))
+
+        # 区间边缘缩量过滤
+        self.RANGE_VOLUME_FILTER_ENABLED = os.getenv(
+            'RANGE_VOLUME_FILTER_ENABLED', 'false').lower() in ('1', 'true', 'yes')
+        self.RANGE_LOOKBACK_HOURS = float(os.getenv('RANGE_LOOKBACK_HOURS', '24'))
+        self.RANGE_POSITION_THRESHOLD = float(os.getenv('RANGE_POSITION_THRESHOLD', '0.95'))
+        self.VOLUME_WINDOW_MIN = int(os.getenv('VOLUME_WINDOW_MIN', '60'))
+        self.VOLUME_WINDOW_MAX = int(os.getenv('VOLUME_WINDOW_MAX', '120'))
+        self.VOLUME_REFERENCE_MINUTES = int(os.getenv('VOLUME_REFERENCE_MINUTES', '240'))
+        self.MEAN_VOLUME_RATIO_THRESHOLD = float(os.getenv('MEAN_VOLUME_RATIO_THRESHOLD', '1.0'))
+
         # 4H特殊参数
         self.HIST4_EXTREME_LIMIT = float(os.getenv('HIST4_EXTREME_LIMIT', '9999'))
         self.HIST4_NEUTRAL_BAND = float(os.getenv('HIST4_NEUTRAL_BAND', '0'))
@@ -312,6 +343,11 @@ class Config:
         # 订单类型
         self.OPEN_TAKER_OR_MAKER = os.getenv('OPEN_TAKER_OR_MAKER', 'MAKER')
         self.OPEN_MAKER_PRICE_RATIO = float(os.getenv('OPEN_MAKER_PRICE_RATIO', '0.0'))
+        # MAKER 挂单价偏移（相对信号收盘价）：
+        #   >=1    绝对点数， 多头 signal_close - offset / 空头 signal_close + offset
+        #   0<x<1  比例，     多头 signal_close * (1 - x)  / 空头 signal_close * (1 + x)
+        #   =0     回退使用 OPEN_MAKER_PRICE_RATIO（按比例）
+        self.OPEN_MAKER_PRICE_OFFSET = float(os.getenv('OPEN_MAKER_PRICE_OFFSET', '0.0'))
         self.OPEN_MAKER_DURATION_MINUTES = int(os.getenv('OPEN_MAKER_DURATION_MINUTES', '5'))
 
         # 手续费率
@@ -325,6 +361,11 @@ class Config:
 
         # 止损止盈 (更新默认值)
         self.STOP_LOSS_POINTS = float(os.getenv('STOP_LOSS_POINTS', '0.02'))
+        # 收盘价止损（程序侧第二道独立止损），0=关闭；
+        # <1 按基准价比例，>=1 按固定点数。
+        # 与交易所 STOP_MARKET 条件单分工：条件单负责盘中影线触发（按止损价成交），
+        # 本项负责"用 1m 收盘价判断止损"（按收盘价平仓）。
+        self.STOP_LOSS_CLOSE_POINTS = float(os.getenv('STOP_LOSS_CLOSE_POINTS', '0'))
         self.TP_LEVELS = json.loads(os.getenv('TP_LEVELS', '[1.006, 1.012, 1.018, 1.024, 1.03]'))
         self.TP_RATIO_PER_LEVEL = float(os.getenv('TP_RATIO_PER_LEVEL', '0.0'))
         self.DRAWDOWN_POINTS = float(os.getenv('DRAWDOWN_POINTS', '0.0002'))

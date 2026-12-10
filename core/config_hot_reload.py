@@ -60,6 +60,20 @@ ROLLING_MEAN_FIELD_MAP = {
 }
 
 
+def _validate_price_change_expression(value):
+    """校验价格判断表达式（AST 白名单），非法时抛错由调用方拒绝应用。"""
+    # 延迟导入，避免 core <-> signal_module 循环导入
+    from signal_module.signal_calculator import _compile_price_change_expression
+
+    _compile_price_change_expression(value)
+
+
+# 需要在热加载时先校验、非法则保留旧值的参数
+PARAM_VALIDATORS = {
+    'PRICE_CHANGE_FUNC_EXPRESSION': _validate_price_change_expression,
+}
+
+
 class ConfigHotReloader:
     """交易参数 JSON 热加载器"""
 
@@ -203,6 +217,16 @@ class ConfigHotReloader:
 
         for key, value in params.items():
             attr_name = key.upper()
+
+            validator = PARAM_VALIDATORS.get(attr_name)
+            if validator is not None:
+                try:
+                    validator(value)
+                except Exception as e:
+                    self.logger.warning(
+                        f"参数 {attr_name} 校验失败，保留原值不做热更新: {e}"
+                    )
+                    continue
 
             try:
                 setattr(config, attr_name, value)

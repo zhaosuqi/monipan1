@@ -646,6 +646,86 @@
                 <label class="form-label small mb-0">15m ATR14/当前收盘价上限(0=关闭)</label>
                 <input name="atr14_15m_close_ratio_limit" class="form-control form-control-sm" value="{{ defaults.get('atr14_15m_close_ratio_limit', 0.0) }}" />
               </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">函数模式价格变化表达式</label>
+                <input name="price_change_func_expression" class="form-control form-control-sm" value="{{ defaults.get('price_change_func_expression', '') }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">BB过滤启用(false/true)</label>
+                <input name="bb_enabled" class="form-control form-control-sm" value="{{ defaults.get('bb_enabled', False) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">BB窗口(分钟)</label>
+                <input name="bb_minutes" class="form-control form-control-sm" value="{{ defaults.get('bb_minutes', 1440) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">BB偏离带</label>
+                <input name="bb_band" class="form-control form-control-sm" value="{{ defaults.get('bb_band', 0.01) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">BB量能占比上限</label>
+                <input name="bb_cap" class="form-control form-control-sm" value="{{ defaults.get('bb_cap', 0.29) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">CCC过滤启用(false/true)</label>
+                <input name="ccc_enabled" class="form-control form-control-sm" value="{{ defaults.get('ccc_enabled', False) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">CCC观察窗口(分钟)</label>
+                <input name="ccc_day_minutes" class="form-control form-control-sm" value="{{ defaults.get('ccc_day_minutes', 1800) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">CCC腿长度(分钟)</label>
+                <input name="ccc_minutes" class="form-control form-control-sm" value="{{ defaults.get('ccc_minutes', 15) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">CCC位置阈值</label>
+                <input name="ccc_position" class="form-control form-control-sm" value="{{ defaults.get('ccc_position', 0.95) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">CCC量能倍数</label>
+                <input name="ccc_volume" class="form-control form-control-sm" value="{{ defaults.get('ccc_volume', 1.25) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">CCC推进比例</label>
+                <input name="ccc_progress" class="form-control form-control-sm" value="{{ defaults.get('ccc_progress', 0.75) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">区间缩量过滤启用(false/true)</label>
+                <input name="range_volume_filter_enabled" class="form-control form-control-sm" value="{{ defaults.get('range_volume_filter_enabled', False) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">区间回溯(小时)</label>
+                <input name="range_lookback_hours" class="form-control form-control-sm" value="{{ defaults.get('range_lookback_hours', 24) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">区间位置阈值</label>
+                <input name="range_position_threshold" class="form-control form-control-sm" value="{{ defaults.get('range_position_threshold', 0.95) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">量比窗口最小(分钟)</label>
+                <input name="volume_window_min" class="form-control form-control-sm" value="{{ defaults.get('volume_window_min', 60) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">量比窗口最大(分钟)</label>
+                <input name="volume_window_max" class="form-control form-control-sm" value="{{ defaults.get('volume_window_max', 120) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">量比对照窗口(分钟)</label>
+                <input name="volume_reference_minutes" class="form-control form-control-sm" value="{{ defaults.get('volume_reference_minutes', 240) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">平均量比阈值</label>
+                <input name="mean_volume_ratio_threshold" class="form-control form-control-sm" value="{{ defaults.get('mean_volume_ratio_threshold', 1.0) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">收盘价止损比例(0=关闭)</label>
+                <input name="stop_loss_close_points" class="form-control form-control-sm" value="{{ defaults.get('stop_loss_close_points', 0.0) }}" />
+              </div>
+              <div class="col-md-6">
+                <label class="form-label small mb-0">MAKER挂单价偏移(0=用比例)</label>
+                <input name="open_maker_price_offset" class="form-control form-control-sm" value="{{ defaults.get('open_maker_price_offset', 0.0) }}" />
+              </div>
                <!-- <div class="col-md-4">
                 <label class="form-label small mb-0">开仓: 4H整点+()分钟不开仓</label>
                 <input name="mask_4h" class="form-control form-control-sm" value="{{ defaults.mask_4h }}" />

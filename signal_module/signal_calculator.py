@@ -7,10 +7,12 @@
 集成移动平均值实时计算功能
 """
 
+import ast
 import json
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional
 
@@ -151,9 +153,97 @@ def _pass_safe_range(history_rows: List[Dict], row: Dict, side_text: str) -> boo
     return True
 
 
-def price_change_limit(window_size: int) -> float:
-    """根据窗口大小计算价格变化阈值。"""
-    return 0.003584 * window_size ** 0.261502 * (math.log(window_size)) ** 0.808209
+DEFAULT_PRICE_CHANGE_FUNC_EXPRESSION = (
+    "0.003584 * window_size ** 0.261502 * log(window_size) ** 0.808209"
+)
+
+# 表达式只允许这些二元/一元运算符，避免 eval 引入任意代码执行
+_PRICE_CHANGE_BINARY_OPERATORS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)
+_PRICE_CHANGE_UNARY_OPERATORS = (ast.UAdd, ast.USub)
+
+
+def _validate_price_change_expression_node(node):
+    """校验价格判断表达式，只允许数字、窗口变量和受支持的数学运算。"""
+    if isinstance(node, ast.Expression):
+        _validate_price_change_expression_node(node.body)
+        return
+    if isinstance(node, ast.BinOp) and isinstance(node.op, _PRICE_CHANGE_BINARY_OPERATORS):
+        _validate_price_change_expression_node(node.left)
+        _validate_price_change_expression_node(node.right)
+        return
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, _PRICE_CHANGE_UNARY_OPERATORS):
+        _validate_price_change_expression_node(node.operand)
+        return
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return
+    if isinstance(node, ast.Name) and node.id == "window_size":
+        return
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "log":
+        if node.keywords or not 1 <= len(node.args) <= 2:
+            raise ValueError("价格判断表达式中的 log 只支持 log(x) 或 log(x, base)")
+        for arg in node.args:
+            _validate_price_change_expression_node(arg)
+        return
+    raise ValueError("价格判断表达式只允许 window_size、数字、+ - * / **、括号和 log")
+
+
+@lru_cache(maxsize=128)
+def _compile_price_change_expression(expression: str):
+    expression = str(expression).strip()
+    if not expression:
+        raise ValueError("价格判断表达式不能为空")
+    if len(expression) > 500:
+        raise ValueError("价格判断表达式不能超过 500 个字符")
+    try:
+        tree = ast.parse(expression, mode="eval")
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError(f"价格判断表达式语法错误: {exc}") from exc
+    _validate_price_change_expression_node(tree)
+    return compile(tree, "<price_change_func_expression>", "eval")
+
+
+def _eval_price_change_expression(expression: str, window_size: int):
+    """计算表达式；非法或计算失败时返回 None（由调用方决定回退策略）。"""
+    try:
+        code = _compile_price_change_expression(expression)
+        value = eval(
+            code,
+            {"__builtins__": {}},
+            {"window_size": float(window_size), "log": math.log},
+        )
+        result = float(value)
+    except Exception as exc:
+        logger.error(
+            "❌ 价格判断表达式计算失败 (window_size=%s, expression=%s): %s",
+            window_size, expression, exc,
+        )
+        return None
+    if not math.isfinite(result):
+        logger.error(
+            "❌ 价格判断表达式结果必须有限 (window_size=%s, expression=%s)",
+            window_size, expression,
+        )
+        return None
+    return result
+
+
+def price_change_limit(window_size: int, expression: Optional[str] = None) -> float:
+    """根据窗口大小和可配置表达式计算价格变化阈值。
+
+    表达式非法时回退到默认表达式（保证实盘不中断），默认表达式仍失败才抛错。
+    """
+    if expression is None:
+        expression = getattr(config, "PRICE_CHANGE_FUNC_EXPRESSION", DEFAULT_PRICE_CHANGE_FUNC_EXPRESSION)
+    result = _eval_price_change_expression(expression, window_size)
+    if result is None:
+        logger.warning(
+            "⚠️ 价格判断表达式无效，回退默认表达式 (window_size=%s, expression=%s)",
+            window_size, expression,
+        )
+        result = _eval_price_change_expression(DEFAULT_PRICE_CHANGE_FUNC_EXPRESSION, window_size)
+    if result is None:
+        raise ValueError(f"价格判断表达式计算失败 (window_size={window_size})")
+    return result
 
 
 def _build_func_price_change_checks():
@@ -375,6 +465,266 @@ def _pass_atr14_close_ratio(row: Dict, side_text: str) -> bool:
         )
         return False
     return True
+
+
+# ============================================================
+# 开仓叠加过滤（移植自 bigtree macd_refactor.py）
+#   - BB / CCC 叠加过滤: overlay_entries_pass
+#   - 区间边缘缩量过滤: range_volume_filter_pass
+# 与 bigtree 保持一致：历史不足 / 数据非法时跳过本次过滤（放行）。
+# ============================================================
+
+_OVERLAY_WINDOW_COLUMNS = ("open_time", "high", "low", "close", "volume")
+
+
+def _config_bool(name: str, default: bool = False) -> bool:
+    """兼容 bool / "true" / 1 多种写法的开关读取。"""
+    raw = getattr(config, name, default)
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("true", "1", "on", "yes")
+    return bool(raw)
+
+
+def _config_float(name: str, default: float) -> float:
+    try:
+        return float(getattr(config, name, default))
+    except Exception:
+        return float(default)
+
+
+def _config_int(name: str, default: int) -> int:
+    try:
+        return int(float(getattr(config, name, default)))
+    except Exception:
+        return int(default)
+
+
+def _range_volume_required_bars() -> int:
+    """区间边缘缩量过滤所需的最少 K 线根数。"""
+    lookback_hours = _config_float("RANGE_LOOKBACK_HOURS", 24)
+    window_min = _config_int("VOLUME_WINDOW_MIN", 60)
+    window_max = _config_int("VOLUME_WINDOW_MAX", 120)
+    reference_minutes = _config_int("VOLUME_REFERENCE_MINUTES", 240)
+    if lookback_hours <= 0 or window_min <= 0 or window_max < window_min or reference_minutes <= 0:
+        return 0
+    lookback_bars = int(lookback_hours * 60)
+    return max(lookback_bars, window_max + reference_minutes)
+
+
+def _overlay_required_bars() -> int:
+    """当前启用的叠加过滤总共需要的最少 K 线根数（0=无需构造窗口）。"""
+    need = 0
+    if _config_bool("BB_ENABLED"):
+        need = max(need, _config_int("BB_MINUTES", 1440))
+    if _config_bool("CCC_ENABLED"):
+        span = _config_int("CCC_MINUTES", 15)
+        lookback = _config_int("CCC_DAY_MINUTES", 1800)
+        need = max(need, lookback, 2 * span + 1)
+    if _config_bool("RANGE_VOLUME_FILTER_ENABLED"):
+        need = max(need, _range_volume_required_bars())
+    return need
+
+
+def _build_overlay_frame(history_rows, row, need: int):
+    """构造以当前 bar 结尾的定长窗口 DataFrame；数据不足返回 None。
+
+    列：open_time / high / low / close / volume，数值列统一转 float，
+    open_time 转 datetime（用于连续性检查）。
+    """
+    if need <= 0:
+        return None
+    rows = list(history_rows or [])
+    if row is not None:
+        rows.append(row)
+    if len(rows) < need:
+        return None
+    rows = rows[-need:]
+
+    data = {column: [] for column in _OVERLAY_WINDOW_COLUMNS}
+    for item in rows:
+        for column in _OVERLAY_WINDOW_COLUMNS:
+            data[column].append(item.get(column) if isinstance(item, dict) else None)
+
+    frame = pd.DataFrame(data)
+    for column in ("high", "low", "close", "volume"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame["open_time"] = pd.to_datetime(frame["open_time"], errors="coerce")
+    return frame
+
+
+def _overlay_tail_window(frame, n: int):
+    """取窗口末尾 n 根；不足或时间不连续返回 None（bigtree window(n) 语义）。"""
+    if frame is None or n <= 0 or len(frame) < n:
+        return None
+    bars = frame.iloc[-n:]
+    if bars["open_time"].isna().any():
+        return None
+    diffs = bars["open_time"].diff().iloc[1:]
+    if len(diffs) and not diffs.eq(pd.Timedelta(minutes=1)).all():
+        return None
+    return bars
+
+
+def _pass_overlay_entries(frame, row: Dict, side_text: str) -> bool:
+    """BB / CCC 叠加过滤：命中条件时禁止本次开仓。
+
+    BB: 典型价格偏离带内的成交量占比超过 BB_CAP 时否决。
+    CCC: 价格处于区间边缘且相邻量能腿满足量能/推进条件时否决。
+    """
+    if not (_config_bool("BB_ENABLED") or _config_bool("CCC_ENABLED")):
+        return True
+    if frame is None:
+        return True
+
+    try:
+        close = float(row.get("close"))
+    except Exception:
+        return True
+    if not np.isfinite(close):
+        return True
+    direction = 1 if side_text == "多头" else -1
+
+    if _config_bool("BB_ENABLED"):
+        bars = _overlay_tail_window(frame, _config_int("BB_MINUTES", 1440))
+        if bars is not None and close > 0:
+            typical = (bars["high"] + bars["low"] + bars["close"]).to_numpy() / 3
+            vol = bars["volume"].to_numpy()
+            total = vol.sum()
+            gap = direction * (typical - close) / close
+            band = _config_float("BB_BAND", 0.01)
+            cap = _config_float("BB_CAP", 0.29)
+            if total > 0:
+                hit_ratio = vol[(gap > 0) & (gap <= band)].sum() / total
+                if hit_ratio > cap:
+                    logger.info(
+                        "❌ 跳过%s开仓 due to BB at %s, hit_ratio=%.4f > cap=%s",
+                        side_text, row.get("close_time"), hit_ratio, cap,
+                    )
+                    return False
+
+    if _config_bool("CCC_ENABLED"):
+        span = _config_int("CCC_MINUTES", 15)
+        lookback = _config_int("CCC_DAY_MINUTES", 1800)
+        bars = _overlay_tail_window(frame, max(lookback, 2 * span + 1))
+        if bars is not None and len(bars) > 2 * span:
+            zone = bars.iloc[-lookback:]
+            high, low = zone["high"].max(), zone["low"].min()
+            distance = close - low if direction == 1 else high - close
+            position = _config_float("CCC_POSITION", 0.95)
+            if high > low and distance / (high - low) >= position:
+                prices = bars["close"]
+                middle = prices.iloc[-span - 1]
+                first = direction * (middle - prices.iloc[-2 * span - 1])
+                second = direction * (close - middle)
+                volume = bars["volume"].to_numpy()
+                v1 = volume[-2 * span:-span].sum()
+                v2 = volume[-span:].sum()
+                ccc_volume = _config_float("CCC_VOLUME", 1.25)
+                ccc_progress = _config_float("CCC_PROGRESS", 0.75)
+                if (
+                    v1 > 0
+                    and v2 >= ccc_volume * v1
+                    and first > 0
+                    and second <= ccc_progress * first
+                ):
+                    logger.info(
+                        "❌ 跳过%s开仓 due to CCC at %s, v2/v1=%.3f, progress=%.4f",
+                        side_text, row.get("close_time"),
+                        (v2 / v1) if v1 > 0 else float("nan"),
+                        (second / first) if first > 0 else float("nan"),
+                    )
+                    return False
+    return True
+
+
+def _pass_range_volume_filter(frame, row: Dict, side_text: str) -> bool:
+    """区间边缘缩量过滤：位置处于区间边缘且平均量比不足时禁止本次开仓。
+
+    与 bigtree 一致：历史不足 / 参数非法 / 数据缺失时跳过本次过滤（放行）。
+    """
+    if not _config_bool("RANGE_VOLUME_FILTER_ENABLED"):
+        return True
+    if frame is None:
+        return True
+
+    lookback_hours = _config_float("RANGE_LOOKBACK_HOURS", 24)
+    position_threshold = _config_float("RANGE_POSITION_THRESHOLD", 0.95)
+    window_min = _config_int("VOLUME_WINDOW_MIN", 60)
+    window_max = _config_int("VOLUME_WINDOW_MAX", 120)
+    reference_minutes = _config_int("VOLUME_REFERENCE_MINUTES", 240)
+    ratio_threshold = _config_float("MEAN_VOLUME_RATIO_THRESHOLD", 1.0)
+    if (
+        lookback_hours <= 0
+        or window_min <= 0
+        or window_max < window_min
+        or reference_minutes <= 0
+    ):
+        logger.info(
+            "区间边缘缩量过滤参数无效，跳过本次过滤 at %s", row.get("close_time"),
+        )
+        return True
+
+    lookback_bars = int(lookback_hours * 60)
+    required_bars = max(lookback_bars, window_max + reference_minutes)
+    if len(frame) < required_bars:
+        logger.info(
+            "区间边缘缩量过滤历史不足，跳过本次过滤 at %s: 可用=%s 根, 需要=%s 根",
+            row.get("close_time"), len(frame), required_bars,
+        )
+        return True
+
+    volume = frame["volume"]
+    ratios = []
+    total_rows = len(frame)
+    for n in range(window_min, window_max + 1):
+        recent = volume.iloc[total_rows - n: total_rows]
+        reference = volume.iloc[total_rows - n - reference_minutes: total_rows - n]
+        if recent.isna().any() or reference.isna().any():
+            logger.info(
+                "区间边缘缩量过滤成交量缺失，跳过本次过滤 at %s: n=%s",
+                row.get("close_time"), n,
+            )
+            return True
+        recent_mean = float(recent.mean())
+        reference_mean = float(reference.mean())
+        if reference_mean <= 0:
+            logger.info(
+                "区间边缘缩量过滤对照均量为零，跳过本次过滤 at %s: n=%s", row.get("close_time"), n,
+            )
+            return True
+        ratios.append(recent_mean / reference_mean)
+    if not ratios:
+        return True
+    mean_volume_ratio = sum(ratios) / len(ratios)
+
+    window = frame.iloc[total_rows - lookback_bars: total_rows]
+    high = float(window["high"].max())
+    low = float(window["low"].min())
+    try:
+        close = float(row.get("close"))
+    except Exception:
+        return True
+    if not all(np.isfinite(value) for value in (high, low, close)) or high == low:
+        logger.info(
+            "区间边缘缩量过滤价格区间无效，跳过本次过滤 at %s: H=%s, L=%s, close=%s",
+            row.get("close_time"), high, low, close,
+        )
+        return True
+
+    if side_text == "多头":
+        position = (close - low) / (high - low)
+    else:
+        position = (high - close) / (high - low)
+
+    blocked = position > position_threshold and mean_volume_ratio < ratio_threshold
+    logger.info(
+        "区间边缘缩量过滤 at %s: side=%s, close=%.2f, H=%.2f, L=%.2f, position=%.4f, 位置阈值=%s, 平均量比=%.4f, 量比阈值=%s, 窗口=%s~%s分钟, 对照=%s分钟, 判定=%s",
+        row.get("close_time"), side_text, close, high, low, position,
+        position_threshold, mean_volume_ratio, ratio_threshold,
+        window_min, window_max, reference_minutes,
+        "禁止开仓(区间边缘且缩量)" if blocked else "通过",
+    )
+    return not blocked
 
 
 @dataclass
@@ -1206,6 +1556,18 @@ class SignalCalculator:
             is_long = False
             reasons.append("15m ATR14波动率过滤未通过")
 
+        if is_long:
+            # 叠加过滤窗口（区间成交量 + BB/CCC），顺序与 bigtree 一致
+            overlay_frame = _build_overlay_frame(
+                history_rows, row, _overlay_required_bars()
+            )
+            if not _pass_range_volume_filter(overlay_frame, row, "多头"):
+                is_long = False
+                reasons.append("区间成交量过滤未通过")
+            elif not _pass_overlay_entries(overlay_frame, row, "多头"):
+                is_long = False
+                reasons.append("BB/CCC叠加过滤未通过")
+
         # 对齐 V5.0：成交量 MA5/MA10 过滤已停用（注释保留，与 macd_refactor.py 一致）
         # if is_long and config.ENABLE_MA5_MA10 and row.get('vol_ma5') is not None and row.get('vol_ma10') is not None:
         #     if row.get('vol_ma5') < row.get('vol_ma10'):
@@ -1633,6 +1995,18 @@ class SignalCalculator:
             is_short = False
             reasons.append("15m ATR14波动率过滤未通过")
 
+        if is_short:
+            # 叠加过滤窗口（区间成交量 + BB/CCC），顺序与 bigtree 一致
+            overlay_frame = _build_overlay_frame(
+                history_rows, row, _overlay_required_bars()
+            )
+            if not _pass_range_volume_filter(overlay_frame, row, "空头"):
+                is_short = False
+                reasons.append("区间成交量过滤未通过")
+            elif not _pass_overlay_entries(overlay_frame, row, "空头"):
+                is_short = False
+                reasons.append("BB/CCC叠加过滤未通过")
+
         # 对齐 V5.0：成交量 MA5/MA10 过滤已停用（注释保留，与 macd_refactor.py 一致）
         # if is_short and config.ENABLE_MA5_MA10 and row.get('vol_ma5') is not None and row.get('vol_ma10') is not None:
         #     if row.get('vol_ma5') < row.get('vol_ma10'):
@@ -1798,6 +2172,9 @@ class SignalCalculator:
             'price_change_func_window_min': config.PRICE_CHANGE_FUNC_WINDOW_MIN,
             'price_change_func_window_max': config.PRICE_CHANGE_FUNC_WINDOW_MAX,
             'price_change_func_steps': config.PRICE_CHANGE_FUNC_STEPS,
+            'price_change_func_expression': getattr(
+                config, 'PRICE_CHANGE_FUNC_EXPRESSION', DEFAULT_PRICE_CHANGE_FUNC_EXPRESSION
+            ),
             'm_price_change': config.M_PRICE_CHANGE,
             'm_price_change_minutes': config.M_PRICE_CHANGE_MINUTES,
             'm_price_change_b': config.M_PRICE_CHANGE_B,
@@ -1836,8 +2213,28 @@ class SignalCalculator:
             # ===== 15m ATR14波动率过滤 =====
             'atr14_15m_close_ratio_limit': getattr(config, 'ATR14_15M_CLOSE_RATIO_LIMIT', 0.0),
 
+            # ===== 开仓叠加过滤 =====
+            'bb_enabled': getattr(config, 'BB_ENABLED', False),
+            'bb_minutes': getattr(config, 'BB_MINUTES', 1440),
+            'bb_band': getattr(config, 'BB_BAND', 0.01),
+            'bb_cap': getattr(config, 'BB_CAP', 0.29),
+            'ccc_enabled': getattr(config, 'CCC_ENABLED', False),
+            'ccc_day_minutes': getattr(config, 'CCC_DAY_MINUTES', 1800),
+            'ccc_minutes': getattr(config, 'CCC_MINUTES', 15),
+            'ccc_position': getattr(config, 'CCC_POSITION', 0.95),
+            'ccc_volume': getattr(config, 'CCC_VOLUME', 1.25),
+            'ccc_progress': getattr(config, 'CCC_PROGRESS', 0.75),
+            'range_volume_filter_enabled': getattr(config, 'RANGE_VOLUME_FILTER_ENABLED', False),
+            'range_lookback_hours': getattr(config, 'RANGE_LOOKBACK_HOURS', 24),
+            'range_position_threshold': getattr(config, 'RANGE_POSITION_THRESHOLD', 0.95),
+            'volume_window_min': getattr(config, 'VOLUME_WINDOW_MIN', 60),
+            'volume_window_max': getattr(config, 'VOLUME_WINDOW_MAX', 120),
+            'volume_reference_minutes': getattr(config, 'VOLUME_REFERENCE_MINUTES', 240),
+            'mean_volume_ratio_threshold': getattr(config, 'MEAN_VOLUME_RATIO_THRESHOLD', 1.0),
+
             # ===== 止盈止损 =====
             'stop_loss_points': config.STOP_LOSS_POINTS,
+            'stop_loss_close_points': getattr(config, 'STOP_LOSS_CLOSE_POINTS', 0.0),
             'tp_levels': list(config.TP_LEVELS) if config.TP_LEVELS else [],
             'tp_ratio_per_level': config.TP_RATIO_PER_LEVEL,
             'drawdown_points': config.DRAWDOWN_POINTS,
@@ -1868,6 +2265,7 @@ class SignalCalculator:
             'fee_rate': config.FEE_RATE,
             'open_taker_or_maker': config.OPEN_TAKER_OR_MAKER,
             'open_maker_price_ratio': config.OPEN_MAKER_PRICE_RATIO,
+            'open_maker_price_offset': getattr(config, 'OPEN_MAKER_PRICE_OFFSET', 0.0),
             'open_maker_duration_minutes': config.OPEN_MAKER_DURATION_MINUTES,
         }
 
