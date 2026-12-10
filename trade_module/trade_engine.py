@@ -1690,6 +1690,9 @@ class TradeEngine:
             _reason_to_action = {
                 'take_profit_final': 'TP',
                 'stop_loss': 'SL',
+                # 收盘价止损（第二道独立止损）：trade_records.action 的 CHECK
+                # 约束没有 SL_CLOSE，这里复用 'SL'，通过 notes/exit_reason 区分
+                'stop_loss_close': 'SL',
                 'timeout_close': 'EOD_CLOSE',
                 'drawdown_close': 'CLOSE_RETREAT',
                 'decay_close': 'CLOSE_DECAY',
@@ -2262,22 +2265,32 @@ class TradeEngine:
                         price: float, high: float = None,
                         low: float = None) -> bool:
         """
-        K线止损检测（兼容旧逻辑，用于回测模式）
+        收盘价止损检测（程序侧）
+
+        分工说明：
+          - 交易所 STOP_MARKET 条件单（_place_initial_stop_loss_order）负责
+            "止损价" 的执行：标记价盘中穿越止损价即按市价平仓，覆盖影线插针。
+          - 本方法负责 "用收盘价判断止损"：只用 1m 收盘价判定是否击穿止损价，
+            命中后按当前价市价平仓，同时撤掉交易所那张条件单。
+
+        两道止损相互独立（STOP_LOSS_POINTS / STOP_LOSS_CLOSE_POINTS），
+        同时命中时取更紧的一道（多头取更高止损价，空头取更低止损价）。
 
         Args:
             pos: 持仓对象
             ts: 当前时间
             price: 当前价格（收盘价）
-            high: 最高价
-            low: 最低价
+            high: 最高价（保留入参兼容旧调用，实际判定不使用）
+            low: 最低价（保留入参兼容旧调用，实际判定不使用）
 
         Returns:
             bool: 是否触发止损并平仓
         """
         # 计算止损价格
         stop_price = self._calculate_stop_price(pos)
-        ref_low = low if low is not None else price
-        ref_high = high if high is not None else price
+        close_stop_price = self._calculate_close_stop_price(pos)
+
+        # 止损判定统一使用 1m 收盘价：ref_low/ref_high 都等于收盘价
         ref_low = price
         ref_high = price
         # 📊 止损计算日志
@@ -2287,34 +2300,47 @@ class TradeEngine:
         )
         self.logger.debug(
             f"   止损参数: STOP_LOSS_POINTS={config.STOP_LOSS_POINTS} | "
-            f"止损价={stop_price:.2f}"
+            f"止损价={stop_price:.2f} | "
+            f"收盘价止损价={close_stop_price if close_stop_price is not None else '关闭'}"
         )
         self.logger.debug(
-            f"   K线价格: 最高={ref_high:.2f} | 最低={ref_low:.2f} | "
+            f"   K线价格: 最高={high if high is not None else price:.2f} | "
+            f"最低={low if low is not None else price:.2f} | "
             f"收盘={price:.2f}"
         )
 
-        # 检查是否触发止损
-        sl_triggered = False
+        # 检查是否触发止损（候选：收盘价止损 / 止损点数）
+        candidates = []
+        if close_stop_price is not None:
+            if pos.side == 'long':
+                if ref_low <= close_stop_price:
+                    candidates.append(('stop_loss_close', close_stop_price))
+            else:
+                if ref_high >= close_stop_price:
+                    candidates.append(('stop_loss_close', close_stop_price))
         if pos.side == 'long':
-            # 多头: 当前最低价 <= 止损价
             if ref_low <= stop_price:
-                sl_triggered = True
-                self.logger.info(
-                    f"🛑 [止损触发] 多头 | "
-                    f"最低价{ref_low:.2f} <= 止损价{stop_price:.2f}"
-                )
+                candidates.append(('stop_loss', stop_price))
         else:  # short
-            # 空头: 当前最高价 >= 止损价
             if ref_high >= stop_price:
-                sl_triggered = True
-                self.logger.info(
-                    f"🛑 [止损触发] 空头 | "
-                    f"最高价{ref_high:.2f} >= 止损价{stop_price:.2f}"
-                )
+                candidates.append(('stop_loss', stop_price))
 
-        if not sl_triggered:
+        if not candidates:
             return False
+
+        if len(candidates) > 1:
+            # 两道止损同时命中：多头取更高（更紧）的止损价，空头取更低的
+            if pos.side == 'long':
+                reason, stop_price = max(candidates, key=lambda item: item[1])
+            else:
+                reason, stop_price = min(candidates, key=lambda item: item[1])
+        else:
+            reason, stop_price = candidates[0]
+
+        self.logger.info(
+            f"🛑 [止损触发] {pos.side} | "
+            f"收盘价{ref_low:.2f} 触发 {reason} | 止损价={stop_price:.2f}"
+        )
 
         # ============================================================
         # 止损已触发，取消所有挂单并市价平仓
@@ -2325,6 +2351,7 @@ class TradeEngine:
         self.logger.info(f"方向: {pos.side}")
         self.logger.info(f"入场价: {pos.entry_price:.2f}")
         self.logger.info(f"止损价: {stop_price:.2f}")
+        self.logger.info(f"触发原因: {reason}")
         self.logger.info(f"当前价: {price:.2f}")
         self.logger.info("=" * 80)
 
@@ -2332,7 +2359,7 @@ class TradeEngine:
         # 取消操作延后到 _market_close_position 成交成功后执行
 
         # 市价单平仓
-        return self._market_close_position(pos, ts, price, reason='stop_loss')
+        return self._market_close_position(pos, ts, price, reason=reason)
 
     def _get_tp_sl_base_price(self, pos: Position) -> float:
         """止盈止损计算基准价。
@@ -2376,6 +2403,32 @@ class TradeEngine:
                 f"   空头止损价: {ref_price:.2f} + {stop:.1f} = {result:.2f}"
             )
             return result
+
+    def _calculate_close_stop_price(self, pos: Position) -> Optional[float]:
+        """计算收盘价止损价（第二道独立止损）。
+
+        参数 STOP_LOSS_CLOSE_POINTS：
+          <=0  关闭该通道（返回 None）
+          <1   按基准价比例（0.027 = 2.7%）
+          >=1  按固定点数
+        基准价与 _calculate_stop_price 一致（信号收盘价/币安持仓均价）。
+        """
+        try:
+            points = float(getattr(config, 'STOP_LOSS_CLOSE_POINTS', 0.0) or 0.0)
+        except Exception:
+            return None
+        if points <= 0:
+            return None
+
+        ref_price = self._get_tp_sl_base_price(pos)
+        if points < 1:
+            stop = round(ref_price * points, 1)
+        else:
+            stop = points
+
+        if pos.side == 'long':
+            return ref_price - stop
+        return ref_price + stop
 
     def _cancel_all_related_orders(self, pos: Position):
         """
@@ -2572,6 +2625,9 @@ class TradeEngine:
         elif reason == 'stop_loss':
             event_label = 'STOP_LOSS'
             details = f"止损触发 尝试次数={pos.sl_order_attempts}"
+        elif reason == 'stop_loss_close':
+            event_label = 'STOP_LOSS_CLOSE'
+            details = f"收盘价止损触发 尝试次数={pos.sl_order_attempts}"
         else:
             event_label = reason.upper() if reason else 'CLOSE'
             details = f"平仓原因: {reason}"
