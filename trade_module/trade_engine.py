@@ -1007,6 +1007,41 @@ class TradeEngine:
             self.logger.warning(f"发送交易历史报告失败: {e}", exc_info=True)
             self.logger.info("=" * 60)
 
+    def _calculate_maker_order_price(self, signal_close: float, side: str) -> float:
+        """计算 MAKER 限价挂单价格（相对信号收盘价偏移）。
+
+        OPEN_MAKER_PRICE_OFFSET：
+          >=1    绝对点数：多头 signal_close - offset，空头 signal_close + offset
+          0<x<1  比例：    多头 signal_close * (1 - x)，空头 signal_close * (1 + x)
+          =0     回退使用 OPEN_MAKER_PRICE_RATIO（按比例，<=0 表示不偏移）
+
+        价格对齐到交易所最小价格步长由交易所层统一处理。
+        """
+        try:
+            offset = float(getattr(config, 'OPEN_MAKER_PRICE_OFFSET', 0.0) or 0.0)
+        except Exception:
+            offset = 0.0
+        try:
+            ratio = float(getattr(config, 'OPEN_MAKER_PRICE_RATIO', 0.0) or 0.0)
+        except Exception:
+            ratio = 0.0
+
+        base = float(signal_close)
+        if base <= 0:
+            return base
+
+        if offset >= 1:
+            delta = offset
+        elif offset > 0:
+            delta = base * offset
+        elif ratio > 0:
+            delta = base * ratio
+        else:
+            return base
+
+        result = base - delta if side == 'long' else base + delta
+        return result if result > 0 else base
+
     def open_position(self, ts, price: float, row: Dict,
                       side: str, signal_name: str) -> bool:
         """
@@ -1174,7 +1209,13 @@ class TradeEngine:
                 'kline_close_time': str(row.get('close_time', '')),  # K线收盘时间
             }
             if is_maker_open:
-                order_params['price'] = float(price)
+                maker_price = self._calculate_maker_order_price(price, side)
+                if maker_price != float(price):
+                    self.logger.info(
+                        f"💱 [MAKER偏移] 挂单价={maker_price:.2f} | 信号收盘价={price:.2f} | "
+                        f"偏移={getattr(config, 'OPEN_MAKER_PRICE_OFFSET', 0.0)}"
+                    )
+                order_params['price'] = float(maker_price)
                 order_params['timeInForce'] = 'GTC'
 
             order = self.exchange.place_order(**order_params)

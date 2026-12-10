@@ -232,3 +232,41 @@ def test_close_stop_reason_mapped_to_allowed_action():
                                              'CLOSE_DECAY', 'MANUAL_CLOSE', 'EOD_CLOSE',
                                              'PARTIAL_CLOSE')
 
+
+# ============================================================
+# MAKER 挂单价偏移
+# ============================================================
+
+def test_maker_price_no_offset(monkeypatch):
+    monkeypatch.setattr(config, "OPEN_MAKER_PRICE_OFFSET", 0.0)
+    monkeypatch.setattr(config, "OPEN_MAKER_PRICE_RATIO", 0.0)
+    engine = make_engine()
+
+    assert engine._calculate_maker_order_price(100.0, "long") == pytest.approx(100.0)
+    assert engine._calculate_maker_order_price(100.0, "short") == pytest.approx(100.0)
+
+
+def test_maker_price_ratio_offset(monkeypatch):
+    monkeypatch.setattr(config, "OPEN_MAKER_PRICE_OFFSET", 0.0)
+    monkeypatch.setattr(config, "OPEN_MAKER_PRICE_RATIO", 0.001)
+    engine = make_engine()
+
+    assert engine._calculate_maker_order_price(100.0, "long") == pytest.approx(99.9)
+    assert engine._calculate_maker_order_price(100.0, "short") == pytest.approx(100.1)
+
+
+def test_maker_price_absolute_offset(monkeypatch):
+    monkeypatch.setattr(config, "OPEN_MAKER_PRICE_OFFSET", 5.0)
+    monkeypatch.setattr(config, "OPEN_MAKER_PRICE_RATIO", 0.0)
+    engine = make_engine()
+
+    assert engine._calculate_maker_order_price(100.0, "long") == pytest.approx(95.0)
+    assert engine._calculate_maker_order_price(100.0, "short") == pytest.approx(105.0)
+
+
+def test_maker_price_fractional_offset(monkeypatch):
+    monkeypatch.setattr(config, "OPEN_MAKER_PRICE_OFFSET", 0.01)
+    engine = make_engine()
+
+    assert engine._calculate_maker_order_price(100.0, "long") == pytest.approx(99.0)
+    assert engine._calculate_maker_order_price(100.0, "short") == pytest.approx(101.0)
