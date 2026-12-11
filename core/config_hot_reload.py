@@ -57,6 +57,7 @@ ROLLING_MEAN_FIELD_MAP = {
     'means_hist1d_count_2': 'macd1d_2',
     'means_dif1d_count_2': 'dif1d_2',
     'means_dea1d_count_2': 'dea1d_2',
+    'means_dea1d_count_3': 'dea1d_3',
 }
 
 

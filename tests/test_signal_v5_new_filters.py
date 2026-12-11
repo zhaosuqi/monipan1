@@ -53,6 +53,7 @@ def _permissive_config(monkeypatch):
                    "MEANS_HIST1D", "MEANS_DIF1D", "MEANS_DEA1D"):
         monkeypatch.setattr(config, f"{prefix}_COUNT", 0)
         monkeypatch.setattr(config, f"{prefix}_COUNT_2", 0)
+    monkeypatch.setattr(config, "MEANS_DEA1D_COUNT_3", 0)
     # 关闭全部防插针/价格窗口/安全范围组，由各用例按需打开
     for suffix in ("", "_B", "_C", "_D", "_E", "_F", "_G"):
         monkeypatch.setattr(config, f"M_PRICE_CHANGE{suffix}", 0.0)

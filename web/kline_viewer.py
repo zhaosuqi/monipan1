@@ -892,6 +892,10 @@ def api_config():
                 'DEA均值数量': p.get('means_dea1d_count_2', 0),
                 'DEA均值限制': p.get('dea1d_means_limit_2', 0),
             },
+            '均值参数-第三组(1d)': {
+                'DEA均值数量': p.get('means_dea1d_count_3', 0),
+                'DEA均值限制': p.get('dea1d_means_limit_3', 999),
+            },
             '止盈止损': {
                 '止损比例': p.get('stop_loss_points', 0.02),
                 '收盘价止损比例(0=关闭)': p.get('stop_loss_close_points', 0.0),

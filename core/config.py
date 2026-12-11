@@ -212,6 +212,12 @@ class Config:
         self.MEANS_DEA1D_COUNT_2 = int(os.getenv('MEANS_DEA1D_COUNT_2', '0'))
         self.DEA1D_MEANS_LIMIT_2 = float(os.getenv('DEA1D_MEANS_LIMIT_2', '0'))
 
+        # V5 均值参数 - 第三组 (1天)
+        # 对齐 bigtree/macd_refactor.py: MEANS_DEA1D_COUNT_3 / DEA1D_MEANS_LIMIT_3
+        # COUNT=0 表示该组不参与开仓判定（bigtree 默认即 0）
+        self.MEANS_DEA1D_COUNT_3 = int(os.getenv('MEANS_DEA1D_COUNT_3', '0'))
+        self.DEA1D_MEANS_LIMIT_3 = float(os.getenv('DEA1D_MEANS_LIMIT_3', '999'))
+
         # ========== V5.0 完整参数集 ==========
 
         # T1参数 (T0变体)

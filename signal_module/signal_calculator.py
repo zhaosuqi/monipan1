@@ -816,6 +816,11 @@ class SignalCalculator:
         if config.MEANS_DEA1D_COUNT_2 > 0:
             self.time_rolling_tracker.init_field('dea1d_2', config.MEANS_DEA1D_COUNT_2)
 
+        # 1天指标第三组窗口
+        # 参考：cg.precompute_sampled_means(df15, 'dea1d', Config.MEANS_DEA1D_COUNT_3)
+        if config.MEANS_DEA1D_COUNT_3 > 0:
+            self.time_rolling_tracker.init_field('dea1d_3', config.MEANS_DEA1D_COUNT_3)
+
         self._sync_rolling_windows_from_config()
         self.logger.info("信号计算器初始化完成,已配置时间窗口移动平均值")
 
@@ -870,6 +875,7 @@ class SignalCalculator:
             'hist4_mean_2', 'dif4_mean_2', 'dea4_mean_2',
             'hist1d_mean', 'dif1d_mean', 'dea1d_mean',
             'hist1d_mean_2', 'dif1d_mean_2', 'dea1d_mean_2',
+            'dea1d_mean_3',
             'vol_ma5', 'vol_ma10',
             'atr14_15m', 'atr14_15m_close_ratio',
         ]
@@ -984,6 +990,9 @@ class SignalCalculator:
         dif1d_mean_2 = self.time_rolling_tracker.update('dif1d_2', ts, row.get('dif1d', 0)) 
         dea1d_mean_2 = self.time_rolling_tracker.update('dea1d_2', ts, row.get('dea1d', 0))
 
+        # 1天指标第三组（只在启用时计算）
+        dea1d_mean_3 = self.time_rolling_tracker.update('dea1d_3', ts, row.get('dea1d', 0))
+
 
         # 将移动平均值添加到row中,供后续检查使用
         row['hist15_mean'] = hist15_mean
@@ -1010,6 +1019,7 @@ class SignalCalculator:
         row['hist1d_mean_2'] = hist1d_mean_2
         row['dif1d_mean_2'] = dif1d_mean_2
         row['dea1d_mean_2'] = dea1d_mean_2
+        row['dea1d_mean_3'] = dea1d_mean_3
         close_time = row.get('close_time', '')
         if '2024-01-02 20:01:59' in str(close_time):
             self.logger.info(row)
@@ -1462,6 +1472,14 @@ class SignalCalculator:
                 is_long = False
                 reasons.append(f"DEA1D均值2: {dea1d:.2f} - {config.DEA1D_MEANS_LIMIT_2:.2f} < {dea1d_mean_2:.2f}")
 
+        # DEA1D均值检查 (第三组)
+        # 对齐 bigtree/macd_refactor.py:2241-2245
+        if is_long and config.MEANS_DEA1D_COUNT_3 != 0:
+            dea1d_mean_3 = row.get('dea1d_mean_3', 0)
+            if dea1d - config.DEA1D_MEANS_LIMIT_3 < dea1d_mean_3:
+                is_long = False
+                reasons.append(f"DEA1D均值3: {dea1d:.2f} - {config.DEA1D_MEANS_LIMIT_3:.2f} < {dea1d_mean_3:.2f}")
+
         # ========== 4小时指标检查 ==========
         # HIST4限制
         if is_long and (hist4 > config.T0_HIST4_LIMIT or hist4 < config.T0_HIST4_LIMIT_MIN):
@@ -1910,6 +1928,14 @@ class SignalCalculator:
                 is_short = False
                 reasons.append(f"DEA1D均值2: {dea1d:.2f} > {dea1d_mean_2:.2f}")
 
+        # DEA1D均值检查 (第三组，空头符号相反)
+        # 对齐 bigtree/macd_refactor.py:2565-2570
+        if is_short and config.MEANS_DEA1D_COUNT_3 != 0:
+            dea1d_mean_3 = row.get('dea1d_mean_3', 0)
+            if dea1d + config.DEA1D_MEANS_LIMIT_3 > dea1d_mean_3:
+                is_short = False
+                reasons.append(f"DEA1D均值3: {dea1d:.2f} > {dea1d_mean_3:.2f}")
+
         # ========== 4小时指标检查 ==========
         # HIST4限制 (空头符号相反)
         if is_short and (hist4 < -1 * config.T0_HIST4_LIMIT or hist4 > -1 * config.T0_HIST4_LIMIT_MIN):
@@ -2152,6 +2178,10 @@ class SignalCalculator:
             'dif1d_means_limit_2': config.DIF1D_MEANS_LIMIT_2,
             'means_dea1d_count_2': config.MEANS_DEA1D_COUNT_2,
             'dea1d_means_limit_2': config.DEA1D_MEANS_LIMIT_2,
+
+            # ===== 均值参数-第三组(1d) =====
+            'means_dea1d_count_3': config.MEANS_DEA1D_COUNT_3,
+            'dea1d_means_limit_3': config.DEA1D_MEANS_LIMIT_3,
 
             # ===== 价格变化参数 =====
             'price_change_limit': config.PRICE_CHANGE_LIMIT,
