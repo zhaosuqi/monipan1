@@ -626,7 +626,7 @@ class BinanceExchange(BaseExchange):
             self.logger.error(f"查询订单失败: {e}", exc_info=True)
             return None
 
-    def get_open_orders(self, symbol: Optional[str] = None) -> List[Order]:
+    def get_open_orders(self, symbol: Optional[str] = None, *, raise_on_error: bool = False) -> List[Order]:
         """查询所有挂单（CMFutures 库接口不稳定，直接用 sign_request）"""
         try:
             api_url = self.client.base_url
@@ -650,6 +650,8 @@ class BinanceExchange(BaseExchange):
             return orders
         except Exception as e:
             self.logger.error(f"查询挂单失败: {e}", exc_info=True)
+            if raise_on_error:
+                raise
             return []
 
     def get_account_info(self, asset: str = 'BTC') -> AccountInfo:

@@ -392,3 +392,179 @@ def test_sync_positions_uses_persisted_remote_stop_loss_id_when_position_lost_id
     assert captured['poll'] == ('sl-remote-1', 98.0)
     assert captured['close'][0] is pos
     assert captured['close'][3] == 'stop_loss_remote'
+
+
+class FakeRemoteTakeProfitExchange(FakeRemoteStopExchange):
+    def __init__(self):
+        super().__init__()
+        self.open_orders = []
+        self.cancelled = []
+        self.position = None
+
+    def place_order(self, **kwargs):
+        self.calls.append(kwargs)
+        order = Order(
+            order_id='tp-remote-1',
+            client_order_id=kwargs['client_order_id'],
+            symbol=kwargs['symbol'],
+            side=OrderSide(kwargs['side']),
+            type=OrderType.LIMIT,
+            status=OrderStatus.NEW,
+            price=kwargs['price'],
+            quantity=kwargs['quantity'],
+        )
+        self.open_orders.append(order)
+        return order
+
+    def get_open_orders(self, symbol, *, raise_on_error=False):
+        return [order for order in self.open_orders if order.status == OrderStatus.NEW]
+
+    def get_order(self, symbol, order_id):
+        return next((order for order in self.open_orders if order.order_id == order_id), None)
+
+    def get_position(self, symbol):
+        return self.position
+
+    def cancel_order(self, symbol, order_id):
+        self.cancelled.append(order_id)
+        return True
+
+
+def test_single_take_profit_posts_reduce_only_limit_for_both_sides(monkeypatch):
+    from core.config import config
+
+    monkeypatch.setattr(config, 'TP_LEVELS', [1.02])
+    monkeypatch.setattr(config, 'TP_SL_BASE_ON_ORDER_PRICE', True)
+
+    for direction, close_side, target in [('long', 'SELL', 102.0), ('short', 'BUY', 98.0)]:
+        engine = make_engine(FakeRemoteTakeProfitExchange())
+        pos = make_position()
+        pos.side = direction
+        pos.benchmark_price = 100.0
+        pos.entry_price = 101.0
+
+        assert engine._ensure_single_take_profit_order(pos, pos.entry_time)
+        assert engine._ensure_single_take_profit_order(pos, pos.entry_time)
+        assert len(engine.exchange.calls) == 1
+        call = engine.exchange.calls[0]
+        assert call['side'] == close_side
+        assert call['order_type'] == 'LIMIT'
+        assert call['reduceOnly'] is True
+        assert call['price'] == target
+        assert call['quantity'] == pos.contracts
+
+
+def test_remote_single_take_profit_does_not_close_from_candle(monkeypatch):
+    from core.config import config
+
+    engine = make_engine(FakeRemoteTakeProfitExchange())
+    pos = make_position()
+    calls = []
+    monkeypatch.setattr(engine, '_market_close_for_tp', lambda *args: calls.append(args) or True)
+    monkeypatch.setattr(config, 'TP_LEVELS', [1.01])
+    row = {'high': 110, 'low': 99, 'close': 110}
+
+    assert not engine.apply_take_profit(pos, pos.entry_time, row['close'], row)
+    assert not calls
+
+    monkeypatch.setattr(config, 'TP_LEVELS', [1.01, 1.02])
+    monkeypatch.setattr(config, 'DRAWDOWN_POINTS', 0)
+    assert engine.apply_take_profit(pos, pos.entry_time, row['close'], row)
+    assert len(calls) == 1
+
+
+def test_remote_take_profit_fill_is_reconciled_and_cancels_stop(monkeypatch):
+    from core.config import config
+
+    monkeypatch.setattr(config, 'TP_LEVELS', [1.02])
+    engine = make_engine(FakeRemoteTakeProfitExchange())
+    pos = make_position()
+    engine.positions.append(pos)
+    pos.sl_order_id = 'sl-remote-1'
+    closed = []
+
+    def close_position(position, ts, price, reason, **kwargs):
+        closed.append((price, reason, kwargs['close_order_id']))
+        engine.positions.remove(position)
+
+    monkeypatch.setattr(engine, 'close_position', close_position)
+    engine._ensure_single_take_profit_order(pos, pos.entry_time)
+    order = engine.exchange.open_orders[0]
+    order.status = OrderStatus.FILLED
+    order.avg_price = 102.3
+    order.filled_quantity = 3
+
+    assert engine.sync_positions_from_exchange(pos.entry_time, 105)
+    assert closed == [(102.3, 'take_profit_final', 'tp-remote-1')]
+    assert engine.exchange.cancelled == ['sl-remote-1']
+
+
+def test_remote_take_profit_reuses_open_order_after_position_restore(monkeypatch):
+    from core.config import config
+
+    monkeypatch.setattr(config, 'TP_LEVELS', [1.02])
+    engine = make_engine(FakeRemoteTakeProfitExchange())
+    original = make_position()
+    assert engine._ensure_single_take_profit_order(original, original.entry_time)
+
+    restored = make_position()
+    restored.trace_id = 'new-trace-after-restart'
+    assert engine._ensure_single_take_profit_order(restored, restored.entry_time)
+    assert restored.tp_order_id == original.tp_order_id
+    assert len(engine.exchange.calls) == 1
+
+
+def test_remote_take_profit_reposts_cancelled_order_for_remaining_contracts(monkeypatch):
+    from core.config import config
+
+    monkeypatch.setattr(config, 'TP_LEVELS', [1.02])
+    exchange = FakeRemoteTakeProfitExchange()
+    engine = make_engine(exchange)
+    pos = make_position()
+    engine.positions.append(pos)
+    assert engine._ensure_single_take_profit_order(pos, pos.entry_time)
+    exchange.open_orders[0].status = OrderStatus.CANCELED
+    exchange.position = {'position_amount': 2, 'entry_price': 100.0}
+
+    assert engine.sync_positions_from_exchange(pos.entry_time, 101)
+    remaining = engine.positions[0]
+    assert remaining.id == pos.id
+    assert remaining.entry_contracts == 3
+    assert engine._ensure_single_take_profit_order(remaining, remaining.entry_time)
+    assert len(exchange.calls) == 2
+    assert exchange.calls[-1]['quantity'] == 2
+
+
+def test_stop_loss_flat_position_cancels_pending_remote_take_profit(monkeypatch):
+    from core.config import config
+
+    monkeypatch.setattr(config, 'TP_LEVELS', [1.02])
+    exchange = FakeRemoteTakeProfitExchange()
+    engine = make_engine(exchange)
+    pos = make_position()
+    engine.positions.append(pos)
+    assert engine._ensure_single_take_profit_order(pos, pos.entry_time)
+
+    assert engine.sync_positions_from_exchange(pos.entry_time, 97.0)
+    assert engine.positions == []
+    assert exchange.cancelled == ['tp-remote-1']
+
+
+def test_remote_take_profit_waits_when_open_order_lookup_fails(monkeypatch):
+    from core.config import config
+
+    monkeypatch.setattr(config, 'TP_LEVELS', [1.02])
+    engine = make_engine(FakeRemoteTakeProfitExchange())
+    pos = make_position()
+
+    def unavailable(symbol, *, raise_on_error=False):
+        assert raise_on_error
+        raise ConnectionError('open order query failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.exchange, 'get_open_orders', unavailable)
+        assert not engine._ensure_single_take_profit_order(pos, pos.entry_time)
+        assert not engine.exchange.calls
+
+    assert engine._ensure_single_take_profit_order(pos, pos.entry_time)
+    assert len(engine.exchange.calls) == 1

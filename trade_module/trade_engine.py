@@ -36,6 +36,8 @@ from trade_module.local_order import Order as LocalOrder
 # 导入交易记录器
 from core.trade_recorder import get_trade_recorder, TradeRecord, PositionRecord
 
+SINGLE_TP_CLIENT_ID_PREFIX = 'mono-tp-'
+
 
 @dataclass
 class Position:
@@ -72,6 +74,7 @@ class Position:
     tp_order_id: Optional[str] = None  # 当前止盈单ID
     tp_order_level: int = 0  # 当前止盈单级别 (0表示未挂单)
     tp_order_contracts: int = 0  # 当前止盈单数量
+    tp_exit_pending: bool = False  # 交易所已无持仓，等待确认止盈单最终状态
 
     # 新增: 止盈回撤追踪 (新策略)
     tp_level_reached: int = 0  # 已达到的止盈级别 (1-N，0表示未触发)
@@ -289,6 +292,108 @@ class TradeEngine:
     def _order_enum_value(self, value: Any) -> Any:
         return getattr(value, 'value', value)
 
+    def _uses_remote_take_profit(self) -> bool:
+        return len(config.TP_LEVELS) == 1 and self.exchange.__class__.__name__ != 'MockExchange'
+
+    def _take_profit_target(self, pos: Position, level: float) -> float:
+        base = self._get_tp_sl_base_price(pos)
+        if level < 1:
+            points = round(base * level, 1)
+        elif level < 2:
+            points = round(base * (level - 1), 1)
+        else:
+            points = level
+        return round(base + points if pos.side == 'long' else base - points, 1)
+
+    def _ensure_single_take_profit_order(self, pos: Position, ts: pd.Timestamp) -> bool:
+        """Place or recover the exchange-managed, closing-only limit order."""
+        side = 'SELL' if pos.side == 'long' else 'BUY'
+        position_key = (pos.trace_id or pos.id).replace('-', '')
+        client_id = f"{SINGLE_TP_CLIENT_ID_PREFIX}{position_key[:28]}"
+        try:
+            if pos.tp_order_id:
+                current = self.exchange.get_order(config.SYMBOL, pos.tp_order_id)
+                if current is None:
+                    return False
+                if self._order_enum_value(current.status) not in ('CANCELED', 'EXPIRED', 'REJECTED'):
+                    return True
+                pos.tp_order_id = None
+
+            # Recover an accepted request after a timeout or position restoration.
+            for order in self.exchange.get_open_orders(config.SYMBOL, raise_on_error=True):
+                if (
+                    (order.client_order_id or '').startswith(SINGLE_TP_CLIENT_ID_PREFIX)
+                    and self._order_enum_value(order.side) == side
+                    and self._order_enum_value(order.type) == 'LIMIT'
+                ):
+                    pos.tp_order_id = str(order.order_id)
+                    return True
+
+            target = self._take_profit_target(pos, config.TP_LEVELS[0])
+            closing_args = (
+                {'positionSide': pos.side.upper()}
+                if getattr(self.exchange, 'hedge_mode', False)
+                else {'reduceOnly': True}
+            )
+            order = self.exchange.place_order(
+                symbol=config.SYMBOL,
+                side=side,
+                order_type='LIMIT',
+                quantity=float(pos.contracts),
+                price=target,
+                client_order_id=client_id,
+                timeInForce='GTC',
+                business_order_type='TP',
+                trace_id=pos.trace_id,
+                kline_close_time=str(ts),
+                **closing_args,
+            )
+            if order and order.order_id and self._order_enum_value(order.status) in (
+                'NEW', 'PARTIALLY_FILLED', 'FILLED',
+            ):
+                pos.tp_order_id = str(order.order_id)
+                self.logger.info(f"单级止盈已提交 | 订单ID={order.order_id} | 价格={target:.2f}")
+                return True
+            self.logger.error(f"单级止盈挂单未确认 | 持仓ID={pos.id}")
+        except Exception as exc:
+            self.logger.warning(f"单级止盈订单同步失败 | 持仓ID={pos.id} | {exc}")
+        return False
+
+    def _settle_single_take_profit_when_flat(self, pos: Position, ts: pd.Timestamp) -> bool:
+        """Settle a filled TP or wait for cancellation before releasing the position."""
+        pos.tp_exit_pending = True
+        order = self.exchange.get_order(config.SYMBOL, pos.tp_order_id)
+        if order is None:
+            if self.exchange.cancel_order(config.SYMBOL, pos.tp_order_id):
+                pos.tp_order_id = None
+                return False
+            return True
+
+        status = self._order_enum_value(order.status)
+        if status == 'FILLED':
+            if pos.sl_order_id and not self.exchange.cancel_order(config.SYMBOL, pos.sl_order_id):
+                stop = self.exchange.get_order(config.SYMBOL, pos.sl_order_id)
+                if stop is None or self._order_enum_value(stop.status) in ('NEW', 'PARTIALLY_FILLED'):
+                    return True
+            actual_price = order.avg_price or order.price
+            if actual_price <= 0:
+                return True
+            if order.filled_quantity > pos.contracts:
+                pos.contracts = int(order.filled_quantity)
+            pos.tp_activated = True
+            pos.tp_level_reached = 1
+            self.logger.info(f"单级止盈挂单成交 | 订单ID={order.order_id} | 成交均价={actual_price:.2f}")
+            self.close_position(pos, ts, actual_price, 'take_profit_final',
+                                close_order_id=str(order.order_id))
+            return True
+
+        if status in ('CANCELED', 'EXPIRED', 'REJECTED') or self.exchange.cancel_order(
+            config.SYMBOL, pos.tp_order_id,
+        ):
+            pos.tp_order_id = None
+            return False
+        return True
+
     def _is_remote_stop_order_for_position(self, order: Any, pos: Position) -> bool:
         """判断一个远端 STOP_MARKET 挂单是否是当前持仓的保护止损单。"""
         order_type = self._order_enum_value(getattr(order, 'type', None))
@@ -465,6 +570,8 @@ class TradeEngine:
         if remote_amt == 0:
             if self.positions:
                 for pos in list(self.positions):
+                    if pos.tp_order_id and self._settle_single_take_profit_when_flat(pos, ts):
+                        return True
                     if self._reconcile_remote_stop_loss_fill(pos, ts):
                         return True
                 old_positions = [(p.side, p.entry_price, p.contracts) for p in self.positions]
@@ -485,6 +592,7 @@ class TradeEngine:
         # 容差改为 1.0 USD，避免币安返回的精度截断（如 72450.49999994 vs 72450.51）触发不必要的持仓重建
         if len(self.positions) == 1:
             local_pos = self.positions[0]
+            local_pos.tp_exit_pending = False
             if (local_pos.side == remote_side and 
                 local_pos.contracts == remote_contracts and
                 abs(local_pos.entry_price - remote_entry) < 1.0):
@@ -494,10 +602,15 @@ class TradeEngine:
         # 不一致，用交易所持仓替换本地
         old_positions = [(p.side, p.entry_price, p.contracts) for p in self.positions]
 
-        # 找到与交易所持仓方向/数量匹配的旧持仓，继承关键字段（避免丢失 sl_order_id 等状态）
+        # 止盈单部分成交后仍继承原持仓的订单和记录 ID。
         old_matched = next(
             (p for p in self.positions
-             if p.side == remote_side and p.contracts == remote_contracts),
+             if p.side == remote_side and (
+                 p.contracts == remote_contracts or (
+                     p.tp_order_id and remote_contracts < p.contracts
+                     and abs(p.entry_price - remote_entry) < 1.0
+                 )
+             )),
             None
         )
         
@@ -508,6 +621,10 @@ class TradeEngine:
         cn = config.CONTRACT_NOTIONAL
         qty_per_contract = cn / remote_entry if remote_entry > 0 else 0
         trace_id = old_matched.trace_id if old_matched else str(uuid.uuid4())
+        entry_contracts = (
+            old_matched.entry_contracts
+            if old_matched and old_matched.tp_order_id else remote_contracts
+        )
 
         new_pos = Position(
             id=old_matched.id if old_matched else str(uuid.uuid4()),
@@ -515,7 +632,7 @@ class TradeEngine:
             entry_price=remote_entry,
             entry_time=old_matched.entry_time if old_matched else ts,
             contracts=remote_contracts,
-            entry_contracts=remote_contracts,
+            entry_contracts=entry_contracts,
             contract_size_btc=qty_per_contract,
             tp_hit=list(old_matched.tp_hit) if old_matched else [],
             tp_activated=old_matched.tp_activated if old_matched else False,
@@ -529,6 +646,7 @@ class TradeEngine:
         )
         # 继承止损单 ID，防止止损单成交后无法检测并推送飞书通知
         if old_matched:
+            new_pos.tp_order_id = old_matched.tp_order_id
             new_pos.sl_order_id = old_matched.sl_order_id
             new_pos.sl_order_attempts = old_matched.sl_order_attempts
             new_pos.sl_order_last_time = old_matched.sl_order_last_time
@@ -1541,12 +1659,8 @@ class TradeEngine:
             f"订单ID={order.order_id}"
         )
 
-        # ============================================================
-        # 开仓成功后，不再预先挂止盈单
-        # 改为实时监测价格，当触及止盈条件时再挂单
-        # ============================================================
-        # if config.TP_LEVELS:
-        #     self._place_initial_tp_order(pos, ts)
+        if self._uses_remote_take_profit():
+            self._ensure_single_take_profit_order(pos, ts)
 
         return True
 
@@ -1840,6 +1954,14 @@ class TradeEngine:
         Returns:
             bool: 是否全部平仓
         """
+        if self._uses_remote_take_profit():
+            return False
+        if pos.tp_order_id:
+            # 热更新离开单级模式时，先撤掉现有止盈单。
+            if not self.exchange.cancel_order(config.SYMBOL, pos.tp_order_id):
+                return False
+            pos.tp_order_id = None
+
         ref_high = row.get('high', price)
         ref_low = row.get('low', price)
         close_price = row.get('close', price)
@@ -1857,17 +1979,10 @@ class TradeEngine:
         # 计算各级止盈价格和预期盈利
         tp_info_list = []
         for idx, lvl in enumerate(tp_levels):
-            if lvl < 1:
-                pts = round(ref_price * lvl, 1)
-            elif lvl >= 1 and lvl < 2:
-                pts = round(ref_price * (lvl - 1), 1)
-            else:
-                pts = lvl
+            tp_target = self._take_profit_target(pos, lvl)
             if pos.side == 'long':
-                tp_target = round(ref_price + pts, 1)
                 tp_pnl = (tp_target - ref_price) * pos.contracts * cn / tp_target
             else:
-                tp_target = round(ref_price - pts, 1)
                 tp_pnl = (ref_price - tp_target) * pos.contracts * cn / tp_target
             hit_mark = "✓" if lvl in pos.tp_hit else ""
             tp_info_list.append(f"L{idx+1}=${tp_target:.2f}(+{tp_pnl:.6f}{self.display_asset}){hit_mark}")
@@ -1888,19 +2003,7 @@ class TradeEngine:
             if lvl in pos.tp_hit:
                 continue
 
-            # 计算目标价格
-            if lvl < 1:
-                pts = round(ref_price * lvl, 1)
-            elif lvl >= 1 and lvl < 2:
-                pts = round(ref_price * (lvl - 1), 1)
-            else:
-                pts = lvl
-
-            target_price = (
-                round(ref_price + pts, 1)
-                if pos.side == 'long'
-                else round(ref_price - pts, 1)
-            )
+            target_price = self._take_profit_target(pos, lvl)
 
             # 检查是否触发止盈（使用最高/最低价判断）
             triggered = False
@@ -3041,9 +3144,15 @@ class TradeEngine:
 
         # 1. 处理现有持仓(止盈、止损、回撤、超时)
         positions_to_close = []
+        remote_tp = self._uses_remote_take_profit()
         for pos in self.positions:
+            if pos.tp_exit_pending:
+                continue
+            if remote_tp:
+                self._ensure_single_take_profit_order(pos, ts)
+
             # 检查止盈
-            if self.apply_take_profit(pos, ts, price, row):
+            if not remote_tp and self.apply_take_profit(pos, ts, price, row):
                 positions_to_close.append(pos)
                 continue
 
@@ -3053,7 +3162,7 @@ class TradeEngine:
                 continue
 
             # 检查回撤
-            if self.check_drawdown(pos, ts, price, row):
+            if not remote_tp and self.check_drawdown(pos, ts, price, row):
                 positions_to_close.append(pos)
                 continue
 
