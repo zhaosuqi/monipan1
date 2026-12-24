@@ -53,6 +53,7 @@ def _load_env_file():
 _load_env_file()
 
 from core.config import config
+from core.execution_settings import validate_route
 from core.config_hot_reload import ConfigHotReloader
 from core.logger import get_logger
 from exchange_layer import ExchangeType, create_exchange
@@ -72,6 +73,7 @@ BALANCE_SYNC_INTERVAL = 60
 
 class DBDrivenTrader:
     """数据驱动交易器"""
+    um = None
     
     def __init__(self, use_testnet: bool = True, silent_startup: bool = False):
         """
@@ -107,14 +109,22 @@ class DBDrivenTrader:
         self.signal_calculator = SignalCalculator()
         
         # 初始化交易引擎（会自动根据配置选择交易所）
-        self._init_exchange()
-        self.trade_engine = TradeEngine()
+        self.mode = validate_route(os.environ,live=not self.use_testnet)
+        self.um = None
+        if self.mode == 'coin':
+            self._init_exchange()
+            self.trade_engine = TradeEngine()
+        else:
+            from trade_module.usdm_runtime import build_um_runtime
+            self.um = build_um_runtime(self.mode, config, dict(os.environ))
+            self.trade_engine = self.um.engine
+            self.silent_startup = True
 
         # 飞书通知机器人
         self.feishu_bot = FeishuBot()
 
         # 初始化配置热加载器（每分钟检查 trading_params.json 变更）
-        self.config_reloader = ConfigHotReloader(feishu_bot=self.feishu_bot)
+        self.config_reloader = ConfigHotReloader(feishu_bot=None if self.mode=="shadow" else self.feishu_bot)
 
         self.logger.info("=" * 60)
         self.logger.info("数据驱动交易器初始化完成")
@@ -122,7 +132,10 @@ class DBDrivenTrader:
         self.logger.info(f"交易对: {config.SYMBOL}")
         self.logger.info("=" * 60)
 
-        self._send_startup_notifications()
+        if self.um is None:
+            self._send_startup_notifications()
+        else:
+            self.logger.info("执行市场 BTCUSDT | %s", self.mode)
 
     def _send_startup_notifications(self):
         """发送仅在系统启动阶段触发的飞书通知。"""
@@ -421,11 +434,15 @@ class DBDrivenTrader:
         
         # 使用 TradeEngine.process_tick() 处理完整的交易逻辑
         # 包括：开仓、止盈、止损、回撤、超时检查
-        self.trade_engine.process_tick(
-            ts=pd.to_datetime(open_time),
-            row=row,
-            signal=signal
-        )
+        # V5 历史只保存币本位数据。
+        if self.um is None:
+            self.trade_engine.process_tick(ts=pd.to_datetime(open_time), row=row, signal=signal)
+        elif signal and signal.action == "open":
+            self.um.offer_signal(
+                start=int(pd.to_datetime(open_time, utc=True).value // 1_000_000),
+                side=signal.side, reason=signal.reason, signal_close=str(close_price),
+                indicators={k: row.get(k) for k in ("macd4h", "dif4h", "macd1h", "macd15m")},
+            )
         
         # 更新前一行数据
         self.prev_row = row
@@ -435,6 +452,22 @@ class DBDrivenTrader:
         self.logger.debug(f"更新 last_processed_time = {self.last_processed_time}")
     
     def run(self):
+        if self.um:
+            self.um.start()
+        try:
+            self._run()
+        finally:
+            if self.um:
+                self.um.stop()
+
+    def _export_params(self):
+        if self.um:
+            path = self.um.settings.path
+            SignalCalculator.export_signal_params(str(path.with_name(path.stem + "_params.json")))
+        else:
+            SignalCalculator.export_signal_params()
+
+    def _run(self):
         """运行交易循环"""
         self.logger.info("=" * 60)
         self.logger.info("启动数据驱动交易系统")
@@ -445,13 +478,15 @@ class DBDrivenTrader:
         self.preload_data()
         
         # 首次同步余额
-        self.logger.info("同步交易所余额...")
-        self.sync_balance()
+        if self.um:
+            self.um.warmed.set()
+        else:
+            self.sync_balance()
 
         # 启动时导出运行时参数（供Web读取）
         try:
-            SignalCalculator.export_signal_params()
-            self.logger.info("运行时参数已导出到 data/running_signal_params.json")
+            self._export_params()
+            self.logger.info("已导出当前执行环境参数")
         except Exception as e:
             self.logger.warning(f"导出运行时参数失败: {e}")
         
@@ -470,14 +505,14 @@ class DBDrivenTrader:
                         self.process_new_data(row)
                 
                 # 定时同步余额
-                if self._should_sync_balance():
+                if self.um is None and self._should_sync_balance():
                     self.sync_balance()
 
                 # 检查交易参数热更新（内部自带 60 秒节流）
                 if self.config_reloader.check_and_reload():
                     # 热更新后重新导出运行时参数（供Web读取）
                     try:
-                        SignalCalculator.export_signal_params()
+                        self._export_params()
                     except Exception:
                         pass
 
@@ -486,7 +521,8 @@ class DBDrivenTrader:
                 
         except KeyboardInterrupt:
             self.logger.info("\n停止交易系统")
-            self._print_summary()
+            if self.um is None:
+                self._print_summary()
     
     def _print_summary(self):
         """打印交易统计"""
@@ -531,6 +567,16 @@ def parse_args(argv=None):
         help="静默启动，不发送启动阶段飞书通知"
     )
     parser.add_argument(
+        "--coin-only",
+        action="store_true",
+        help="币本位单元专用：TRADE_MARKET 非 COIN_M 时拒绝启动"
+    )
+    parser.add_argument(
+        "--um-only",
+        action="store_true",
+        help="U 本位单元专用：TRADE_MARKET 非 USD_M 时拒绝启动"
+    )
+    parser.add_argument(
         "--push-freq",
         choices=['high', 'low'],
         default=None,
@@ -545,6 +591,26 @@ def main(argv=None):
 
     global PRELOAD_COUNT
     PRELOAD_COUNT = args.preload
+
+    # 单元与市场必须匹配，避免币本位进程误跑 U 本位（或反之）
+    market = os.environ.get("TRADE_MARKET", "COIN_M")
+    if args.coin_only and args.um_only:
+        logger.error("--coin-only 与 --um-only 不能同时使用")
+        raise SystemExit(3)
+    if args.coin_only and market != "COIN_M":
+        logger.error(
+            "币本位单元检测到 TRADE_MARKET=%s，拒绝启动。"
+            "U 本位请使用 db-driven-trading-usdm.service，切换步骤见 docs/usdm-runbook.md",
+            market,
+        )
+        raise SystemExit(3)
+    if args.um_only and market != "USD_M":
+        logger.error(
+            "U 本位单元检测到 TRADE_MARKET=%s，拒绝启动。"
+            "请检查 .env.usdm 是否已配置 TRADE_MARKET=USD_M",
+            market,
+        )
+        raise SystemExit(3)
 
     # 推送频次：启动参数优先于环境变量，需在创建任何 FeishuBot 之前设置
     if args.push_freq:

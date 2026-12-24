@@ -170,3 +170,15 @@ def switch_exchange(exchange_type: ExchangeType, **kwargs):
     _exchange_instance.connect()
 
     logger.info("✓ 交易所切换完成")
+
+def create_usdm_exchange(settings, env):
+    """Never fall back to generic keys or an inferred network."""
+    from .binance_usdm_exchange import make_client, Exchange
+
+    if settings.mode not in ("live", "testnet"):
+        raise ValueError("影子模式不创建交易客户端")
+    prefix = "BINANCE_" + settings.mode.upper() + "_API_"
+    key, secret = env.get(prefix + "KEY"), env.get(prefix + "SECRET")
+    if not key or not secret:
+        raise ValueError("缺少当前环境专用密钥")
+    return Exchange(make_client(key, secret, settings.mode == "testnet"))
