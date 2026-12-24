@@ -10,6 +10,14 @@ from pathlib import Path
 from typing import Any, Dict
 
 
+def _safe_int(value: str, default: int) -> int:
+    """Parse an integer without letting a bad env value break the process."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 class Config:
     """配置管理类"""
 
@@ -91,6 +99,16 @@ class Config:
 
         # 交易对
         self.SYMBOL = os.getenv('SYMBOL', 'BTCUSD_PERP')
+        self.TRADE_MARKET = os.getenv('TRADE_MARKET', 'COIN_M')
+        self.TRADE_SYMBOL = os.getenv('TRADE_SYMBOL', self.SYMBOL)
+
+        # U 本位执行配置（仅 TRADE_MARKET=USD_M 时生效，启动时冻结，不参与热更新）
+        self.MARGIN_ASSET = os.getenv('MARGIN_ASSET', '')
+        self.UM_MODE = os.getenv('UM_MODE', '')
+        self.UM_ACCOUNT_ID = os.getenv('UM_ACCOUNT_ID', '')
+        self.UM_TP_SL_BASE = os.getenv('UM_TP_SL_BASE', 'FILL_AVG')
+        self.UM_ENTRY_TTL_SECONDS = _safe_int(os.getenv('UM_ENTRY_TTL_SECONDS', '10'), 10)
+        self.UM_MAX_NOTIONAL_USDT = os.getenv('UM_MAX_NOTIONAL_USDT', '')
 
         # 模式
         self.REPLAY_MODE = os.getenv('REPLAY_MODE', '1').lower() in ('1', 'true', 'yes')  # 默认为回测模式

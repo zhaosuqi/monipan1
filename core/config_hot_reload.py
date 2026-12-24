@@ -219,6 +219,10 @@ class ConfigHotReloader:
         for key, value in params.items():
             attr_name = key.upper()
 
+            if attr_name.startswith(("UM_", "BINANCE_")) or attr_name in {
+                "SYMBOL", "TRADE_MARKET", "TRADE_SYMBOL", "MARGIN_ASSET", "EXCHANGE_TYPE"
+            }:
+                continue
             validator = PARAM_VALIDATORS.get(attr_name)
             if validator is not None:
                 try:
