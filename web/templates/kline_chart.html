@@ -427,7 +427,7 @@
             <div class="header-left">
                 <div class="logo">📊 K线图</div>
                 <div class="symbol-info">
-                    <span class="symbol-name">BTCUSD_PERP</span>
+                    <span class="symbol-name">BTCUSD_PERP{% if um_mode %} → BTCUSDT · {{ um_mode }}{% endif %}</span>
                     <span class="symbol-type">币本位永续</span>
                 </div>
                 <div class="price-info">
@@ -561,7 +561,7 @@
                                 <th>平仓时间</th>
                                 <th>平仓价</th>
                                 <th>数量</th>
-                                <th>盈亏</th>
+                                <th>{% if um_mode %}盈亏 USDT（未含资金费）{% else %}盈亏{% endif %}</th>
                                 <th>手续费</th>
                                 <th>平仓原因</th>
                             </tr>
@@ -1034,7 +1034,7 @@
         // 加载交易标记
         async function loadTradeMarkers() {
             try {
-                const response = await apiFetch('/api/trades?limit=200');
+                const response = await apiFetch('/api/trades?limit=200{% if um_mode %}&view_mode=signal{% endif %}');
                 const result = await response.json();
 
                 if (result.success && result.data.length > 0) {
@@ -1099,7 +1099,7 @@
                     shape: markerType,
                     text: markerText,
                     size: 2,
-                    tooltip: `${trade.action} ${trade.side} ${trade.contracts}张 @${trade.exit_price || trade.entry_price || '--'} PnL:${trade.net_pnl ? trade.net_pnl.toFixed(4) : '--'}`
+                    tooltip: trade.signal_close ? `信号 ${trade.signal_close} · U 收盘 ${trade.exec_close}` : `${trade.action} ${trade.side} ${trade.contracts}张 @${trade.exit_price || trade.entry_price || '--'} PnL:${trade.net_pnl ? trade.net_pnl.toFixed(4) : '--'}`
                 });
             });
 
@@ -1236,7 +1236,7 @@
                 if (result.success && result.data.length > 0) {
                     tbody.innerHTML = result.data.map(pos => {
                         const pnlClass = pos.unrealized_pnl >= 0 ? 'pnl-positive' : 'pnl-negative';
-                        const pnlPercent = pos.entry_price ? ((pos.current_price - pos.entry_price) / pos.entry_price * 100).toFixed(2) : 0;
+                        const pnlPercent = pos.entry_price ? ((pos.current_price - pos.entry_price) * (pos.side === "SHORT" ? -1 : 1) / pos.entry_price * 100).toFixed(2) : 0;
                         return `
                             <tr>
                                 <td>${pos.symbol || 'BTCUSD_PERP'}</td>
@@ -1268,7 +1268,7 @@
                     const bal = result.data;
                     tbody.innerHTML = `
                         <tr>
-                            <td>BTC</td>
+                            <td>{% if um_mode %}USDT{% else %}BTC{% endif %}</td>
                             <td>${bal.total_wallet_balance ? bal.total_wallet_balance.toFixed(8) : '0'}</td>
                             <td>${bal.available_balance ? bal.available_balance.toFixed(8) : '0'}</td>
                             <td class="${bal.unrealized_pnl >= 0 ? 'pnl-positive' : 'pnl-negative'}">${bal.unrealized_pnl ? bal.unrealized_pnl.toFixed(8) : '0'}</td>
@@ -1370,10 +1370,10 @@
                                 <td class="${sideClass}">${sideText}</td>
                                 <td class="${statusClass}">${order.status === 'OPEN' ? '持仓中' : '已关闭'}</td>
                                 <td>${entryTime}</td>
-                                <td>${order.entry_price ? formatPrice(order.entry_price) : '--'}</td>
+                                <td title="${order.signal_close ? `信号收盘 ${order.signal_close} · U 收盘 ${order.exec_close} · U 成交 ${order.entry_price}` : ''}">${order.entry_price ? formatPrice(order.entry_price) : '--'}</td>
                                 <td>${exitTime}</td>
                                 <td>${order.exit_price ? formatPrice(order.exit_price) : '--'}</td>
-                                <td>${order.entry_contracts || '--'}</td>
+                                <td>${order.entry_contracts || '--'}{% if um_mode %} BTC{% endif %}</td>
                                 <td class="${pnlClass}">${order.net_pnl !== null && order.net_pnl !== undefined ? order.net_pnl.toFixed(4) : '--'}</td>
                                 <td>${order.total_fee !== null && order.total_fee !== undefined ? order.total_fee.toFixed(4) : '--'}</td>
                                 <td>${exitReasonText}</td>

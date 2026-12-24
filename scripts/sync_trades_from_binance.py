@@ -964,6 +964,82 @@ class BinanceTradeSync:
         }
 
 
+def sync_um_range(client, ledger, start, end, export=None):
+    """Inclusive UTC milliseconds. Split full pages without skipping boundary fills."""
+
+    def fetch(method, lo, hi, **extra):
+        rows = method(symbol="BTCUSDT", startTime=lo, endTime=hi, limit=1000, **extra)
+        if not isinstance(rows, list):
+            raise ValueError("成交同步响应异常")
+        if len(rows) < 1000:
+            return rows
+        if hi == lo:
+            raise ValueError("单毫秒达到分页上限，游标未推进")
+        mid = (lo + hi) // 2
+        return fetch(method, lo, mid, **extra) + fetch(method, mid + 1, hi, **extra)
+
+    while start <= end:
+        high = min(end, start + 6 * 86400000 - 1)
+        trades = fetch(client.futures_account_trades, start, high)
+        income = fetch(client.futures_income_history, start, high, incomeType="FUNDING_FEE")
+        ledger.record(trades, income)
+        if export is not None:
+            export.extend(trades)
+        ledger.put("sync", dict(until=max(high, ledger.get("sync").get("until", 0))))
+        start = high + 1
+
+
+def run_um_sync(args):
+    from datetime import timezone
+    from core.execution_settings import Settings
+    from core.usdm_ledger import Ledger, report
+    from exchange_layer.exchange_factory import create_usdm_exchange
+
+    st = Settings.read(os.environ, args.live, config.data_dir)
+    if args.summary:
+        print(json.dumps(report(st.path, "summary"), ensure_ascii=False))
+        return
+    if st.mode == "shadow" or args.testnet != (st.mode == "testnet"):
+        raise ValueError("明确指定与 UM_MODE 对应的 --testnet 或 --live")
+    api = create_usdm_exchange(st, os.environ)
+    api.account(config.LEVERAGE)
+    if args.sync_positions:
+        print("BTCUSDT 只读仓位", api.position())
+        return
+
+    def ms(text):
+        return int(pd.to_datetime(text, utc=True).timestamp() * 1000)
+
+    ledger = Ledger(st.path, owner=False)
+    try:
+        while True:
+            now = int(datetime.now(timezone.utc).timestamp() * 1000)
+            end = min(now, ms(args.end)) if args.end else now
+            start = ms(args.start) if args.start else end - args.hours * 3600000
+            if args.year:
+                start = ms(f"{args.year}-01-01")
+                end = min(ms(f"{args.year+1}-01-01") - 1, now)
+            elif args.export_monthly_excel:
+                start = end - 30 * 86400000
+            elif not args.force_full and not args.start and ledger.get("sync"):
+                start = min(start, ledger.get("sync")["until"] - 3600000)
+            rows = [] if args.export_monthly_excel else None
+            sync_um_range(api.client, ledger, start, end, rows)
+            if rows is not None:
+                raw = normalize_trade_rows(rows)
+                path = (
+                    Path(args.output)
+                    if args.output
+                    else config.data_dir / "exports" / f"{st.path.stem}_{end}.xlsx"
+                )
+                print(write_trade_export_excel(path, raw, build_summary_rows(raw)))
+            if not args.daemon:
+                return
+            time.sleep(max(1, args.interval) * 60)
+    finally:
+        ledger.close()
+
+
 def main():
     """主函数"""
     import argparse
@@ -996,6 +1072,9 @@ def main():
         exchange_type = 'testnet'
     elif args.live:
         exchange_type = 'live'
+
+    if os.getenv('TRADE_MARKET','COIN_M')!='COIN_M':
+        return run_um_sync(args)
 
     if args.export_monthly_excel:
         if args.testnet:

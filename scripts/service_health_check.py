@@ -233,6 +233,23 @@ def _create_feishu_bot():
     return FeishuBot()
 
 
+def check_usdm(path, now, max_age):
+    from core.usdm_ledger import report
+
+    try:
+        h = report(path, "health")
+        if not h or now - h["heartbeat"] / 1000 > max_age:
+            return "U 本位执行进程未更新"
+        if not h.get("minute") or now - h["minute"] / 1000 - 60 > max_age:
+            return "BTCUSDT 收盘行情过期"
+        if now - h["reconciled"] / 1000 > max_age or h.get("reason"):
+            return "U 本位对账异常 " + h.get("reason", "")
+        if h["phase"] == "OPEN" and not h.get("protected"):
+            return "持仓保护待核对"
+    except Exception as exc:
+        return f"U 本位账本不可用 {type(exc).__name__}"
+
+
 def run_health_checks(
     *,
     state_dir: Any,
@@ -262,6 +279,15 @@ def run_health_checks(
         db_path, INDICATOR_TABLE, max_age_seconds, now_dt
     )
     results[WEB_ITEM] = check_web(web_url, http_getter=http_getter)
+
+    if os.getenv('TRADE_MARKET')=='USD_M' and os.getenv('UM_MODE','shadow')!='shadow':
+        try:
+            from core.execution_settings import selected_path
+            path=selected_path(os.environ,PROJECT_ROOT/'data')
+        except Exception as exc:
+            results['usdm']=f"U 本位账本路径无效 {type(exc).__name__}"
+        else:
+            results['usdm']=check_usdm(path,now,max_age_seconds)
 
     pending_alerts: List[Tuple[str, str]] = []
     pending_recoveries: List[str] = []

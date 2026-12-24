@@ -72,6 +72,11 @@ class FeishuBot:
         """获取当前东八区时间字符串"""
         return datetime.now(FeishuBot.TZ_EAST8).strftime("%Y-%m-%d %H:%M:%S")
 
+    def send_usdm_notice(self, mode, message):
+        if mode not in ("live", "testnet"):
+            return False
+        return self.send_message(f"[{mode}] BTCUSDT · USDT 保证金\n{message}", category="alert")
+
     def send_message(self, message: str, category: str = 'message') -> bool:
         """发送普通文本消息
 

@@ -195,7 +195,7 @@
   <div class="container-main">
     <div class="page-header">
       <h1 class="h4 mb-1">交易参数查看</h1>
-      <p class="page-subtitle">黑色主题参数面板，参数为只读展示。</p>
+      <p class="page-subtitle">{% if um_mode %}BTCUSD_PERP 信号 · BTCUSDT 执行 · USDT 结算 · {{ um_mode }}{% else %}黑色主题参数面板，参数为只读展示。{% endif %}</p>
     </div>
 
     <div class="container-fluid px-0">

@@ -26,6 +26,7 @@ from flask import (Flask, jsonify, redirect, render_template, request, session,
                    url_for)
 
 from core.config import config
+from core.execution_settings import selected_path
 from core.logger import get_logger
 from interaction_module.feishu_bot import parse_webhooks
 
@@ -33,6 +34,25 @@ logger = get_logger('kline_viewer')
 
 # 运行时参数文件路径（由交易引擎通过 SignalCalculator.export_signal_params() 导出）
 _RUNNING_PARAMS_JSON = Path(__file__).parent.parent / 'data' / 'running_signal_params.json'
+
+UM_PATH = None
+try:
+    UM_PATH = selected_path(os.environ, config.data_dir)
+except Exception:  # U 本位配置不完整时保持币本位视图，不影响 Web 服务启动
+    logger.exception("U 本位账本路径解析失败，回退到币本位视图")
+if UM_PATH:
+    _RUNNING_PARAMS_JSON = UM_PATH.with_name(UM_PATH.stem + '_params.json')
+
+
+def um_response(view):
+    from web.usdm_views import read_view
+
+    limit = max(1, min(request.args.get("limit", 100, type=int), 1000))
+    try:
+        return jsonify(success=True, market="USD_M", data=read_view(UM_PATH, view, limit))
+    except Exception:
+        logger.exception("U 本位账本读取失败")
+        return jsonify(success=False, error="U 本位账本不可用"), 503
 
 
 def _load_signal_params() -> dict:
@@ -289,7 +309,7 @@ def build_readonly_param_defaults():
 @login_required
 def index():
     """主页面"""
-    return render_template('kline_chart.html')
+    return render_template('kline_chart.html', um_mode=os.getenv('UM_MODE','shadow') if UM_PATH else None)
 
 
 @app.route('/params')
@@ -297,7 +317,7 @@ def index():
 def params_page():
     """交易参数展示页面"""
     defaults = build_readonly_param_defaults()
-    return render_template('trade_params.html', defaults=defaults)
+    return render_template('trade_params.html', defaults=defaults, um_mode=os.getenv('UM_MODE','shadow') if UM_PATH else None)
 
 
 @app.route('/logs')
@@ -559,6 +579,8 @@ def api_stats():
 
 @app.route('/api/orders')
 def api_orders():
+    if UM_PATH:
+        return um_response('orders')
     """获取订单列表"""
     limit = int(request.args.get('limit', 50))
     
@@ -598,6 +620,8 @@ def api_orders():
 
 @app.route('/api/positions')
 def api_positions():
+    if UM_PATH:
+        return um_response('positions')
     """获取持仓信息"""
     try:
         conn = get_db_connection()
@@ -647,6 +671,8 @@ def api_positions():
 
 @app.route('/api/balance')
 def api_balance():
+    if UM_PATH:
+        return um_response('balance')
     """获取资金信息"""
     try:
         # 尝试从交易引擎获取实时余额
@@ -703,6 +729,8 @@ def api_balance():
 
 @app.route('/api/events')
 def api_events():
+    if UM_PATH:
+        return um_response('events')
     """获取事件日志"""
     limit = int(request.args.get('limit', 50))
     
@@ -998,6 +1026,11 @@ def api_config():
             },
         }
 
+        if UM_PATH:
+            params['基础配置'].update(执行合约='BTCUSDT', 执行模式=os.getenv('UM_MODE','shadow'))
+            params['仓位配置']={'保证金':'USDT','杠杆倍数':config.LEVERAGE,
+                '名义上限(USDT)':os.getenv('UM_MAX_NOTIONAL_USDT') or '未设置',
+                '止盈止损基准':os.getenv('UM_TP_SL_BASE','FILL_AVG')}
         return jsonify({'success': True, 'data': params})
 
     except Exception as e:
@@ -1007,6 +1040,8 @@ def api_config():
 
 @app.route('/api/trades')
 def api_trades():
+    if UM_PATH:
+        return um_response({'trade':'fills','signal':'signals'}.get(request.args.get('view_mode'),'trades'))
     """获取交易记录（按持仓/订单维度聚合）"""
     limit = int(request.args.get('limit', 100))
     start_time = request.args.get('start_time', None)
@@ -1081,6 +1116,8 @@ def api_trades():
 
 @app.route('/api/positions')
 def api_positions_v2():
+    if UM_PATH:
+        return um_response('positions')
     """获取持仓记录"""
     status = request.args.get('status', None)
     limit = int(request.args.get('limit', 100))
@@ -1100,6 +1137,8 @@ def api_positions_v2():
 
 @app.route('/api/trade_summary')
 def api_trade_summary():
+    if UM_PATH:
+        return um_response('summary')
     """获取交易汇总统计"""
     try:
         from core.trade_recorder import get_trade_recorder
