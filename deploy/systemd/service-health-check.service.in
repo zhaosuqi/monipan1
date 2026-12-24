@@ -8,6 +8,7 @@ Type=oneshot
 User=@SERVICE_USER@
 WorkingDirectory=@PROJECT_ROOT@
 EnvironmentFile=@PROJECT_ROOT@/.env
+EnvironmentFile=-@PROJECT_ROOT@/.env.usdm
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@PYTHON_BIN@ @PROJECT_ROOT@/scripts/service_health_check.py
 NoNewPrivileges=true

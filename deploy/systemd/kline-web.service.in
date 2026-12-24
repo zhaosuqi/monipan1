@@ -10,6 +10,7 @@ Type=simple
 User=@SERVICE_USER@
 WorkingDirectory=@PROJECT_ROOT@
 EnvironmentFile=@PROJECT_ROOT@/.env
+EnvironmentFile=-@PROJECT_ROOT@/.env.usdm
 Environment=PYTHONUNBUFFERED=1
 ExecStart=@PYTHON_BIN@ @PROJECT_ROOT@/web/kline_viewer.py --port @WEB_PORT@
 ExecStopPost=@PYTHON_BIN@ @PROJECT_ROOT@/scripts/notify_db_trading_failure.py --unit kline-web.service --result ${SERVICE_RESULT} --exit-code ${EXIT_CODE} --exit-status ${EXIT_STATUS} --state-file /run/kline-web/failure-alert

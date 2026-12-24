@@ -228,7 +228,11 @@ def test_long_running_service_supervision_and_hardening_contract(unit):
     assert values["RestartSec"] == ["5"]
     assert values["NoNewPrivileges"] == ["true"]
     assert values["PrivateTmp"] == ["true"]
-    assert values["EnvironmentFile"] == ["@PROJECT_ROOT@/.env"]
+    assert values["EnvironmentFile"] == (
+        ["@PROJECT_ROOT@/.env", "-@PROJECT_ROOT@/.env.usdm"]
+        if unit in ("kline-web.service", "service-health-check.service")
+        else ["@PROJECT_ROOT@/.env"]
+    )
     assert values["Environment"] == ["PYTHONUNBUFFERED=1"]
     assert values["RuntimeDirectory"] == [name]
     assert values["SyslogIdentifier"] == [name]

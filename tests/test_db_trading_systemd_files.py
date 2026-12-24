@@ -208,7 +208,7 @@ def test_systemd_service_execution_and_failure_alert_contract():
     assert values["EnvironmentFile"] == ["@PROJECT_ROOT@/.env"]
     assert values["Environment"] == ["PYTHONUNBUFFERED=1"]
     assert values["ExecStart"] == [
-        "@PYTHON_BIN@ @PROJECT_ROOT@/data/db_driven_trading.py --live --silent-startup"
+        "@PYTHON_BIN@ @PROJECT_ROOT@/data/db_driven_trading.py --coin-only --live --silent-startup"
     ]
     assert values["ExecStopPost"] == [
         "@PYTHON_BIN@ @PROJECT_ROOT@/scripts/notify_db_trading_failure.py "

@@ -65,7 +65,17 @@ validate_installer_identity() {
 }
 
 usage() {
-    echo "用法: $0 [service-user] [--user USER] [--python ABSOLUTE_PATH] [--web-port PORT] [--only UNIT]... [--dry-run]" >&2
+    cat >&2 <<'EOF'
+用法: $0 [service-user] [--user USER] [--python ABSOLUTE_PATH] [--web-port PORT] [--only UNIT]... [--dry-run]
+
+--only 可选值:
+  realtime-kline-sync.service / sync-macd-indicators.service / kline-web.service
+  service-health-check.service / service-health-check.timer
+  db-driven-trading-usdm.service        U 本位影子/测试网（默认不安装）
+  db-driven-trading-usdm-live.service   U 本位实盘（默认不安装，需单独授权）
+
+U 本位单元与币本位单元是两个独立进程，同一账户只能启用其中一个 U 本位单元。
+EOF
 }
 
 SERVICE_USER_OPTION=""
@@ -155,6 +165,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 NOTIFIER="$PROJECT_ROOT/scripts/notify_db_trading_failure.py"
 HEALTH_CHECK_SCRIPT="$PROJECT_ROOT/scripts/service_health_check.py"
 ENV_FILE="$PROJECT_ROOT/.env"
+UM_ENV_FILE="$PROJECT_ROOT/.env.usdm"
 CURRENT_USER="$(id -un)"
 INSTALLER_EUID="$EUID"
 SERVICE_USER="${SERVICE_USER_OPTION:-${POSITIONAL_USER:-${SUDO_USER:-$CURRENT_USER}}}"
@@ -175,6 +186,15 @@ UNIT_NAMES=(
     service-health-check.timer
 )
 
+# 可选单元：默认不安装。U 本位执行与币本位是两个独立进程，
+# 只能按需安装其中一个 U 本位单元，避免同一账户重复接管。
+#   db-driven-trading-usdm.service       影子/测试网（不加 --live）
+#   db-driven-trading-usdm-live.service  实盘（加 --live，需单独授权）
+OPTIONAL_UNITS=(
+    db-driven-trading-usdm.service
+    db-driven-trading-usdm-live.service
+)
+
 SELECTED_UNITS=()
 if (( ${#ONLY_OPTIONS[@]} > 0 )); then
     for requested in "${ONLY_OPTIONS[@]}"; do
@@ -182,7 +202,7 @@ if (( ${#ONLY_OPTIONS[@]} > 0 )); then
         base="${base%.service}"
         base="${base%.timer}"
         matched=0
-        for unit in "${UNIT_NAMES[@]}"; do
+        for unit in "${UNIT_NAMES[@]}" ${OPTIONAL_UNITS[@]+"${OPTIONAL_UNITS[@]}"}; do
             if [[ "$unit" == "$base".* ]]; then
                 duplicate=0
                 for existing in ${SELECTED_UNITS[@]+"${SELECTED_UNITS[@]}"}; do
@@ -256,38 +276,62 @@ if (( needs_notifier )) && ! [[ -f "$NOTIFIER" ]]; then
 fi
 
 if (( ! DRY_RUN )); then
-    if ! [[ -f "$ENV_FILE" ]]; then
-        echo "错误: 找不到必需的环境变量文件: $ENV_FILE" >&2
-        exit 1
-    fi
+    # 不同单元使用不同的环境文件：币本位单元读 .env，U 本位单元读 .env.usdm。
+    needs_um_env=0
+    needs_cm_env=0
+    for unit in "${SELECTED_UNITS[@]}"; do
+        case "$unit" in
+            db-driven-trading-usdm*.service)
+                needs_um_env=1
+                ;;
+            *)
+                needs_cm_env=1
+                ;;
+        esac
+    done
 
     if ! STAT_BIN="$(command -v stat)" ||
         ! [[ "$STAT_BIN" == /* && -x "$STAT_BIN" ]]; then
         echo "错误: 未找到 Linux stat 命令" >&2
         exit 1
     fi
-    if ! ENV_METADATA="$("$STAT_BIN" -c '%U %a' -- "$ENV_FILE")"; then
-        echo "错误: 无法读取 .env 的所有者和权限" >&2
-        exit 1
-    fi
-    read -r ENV_OWNER ENV_MODE ENV_EXTRA <<< "$ENV_METADATA"
-    ENV_REMEDIATION="修复: sudo chown $SERVICE_USER '$ENV_FILE' && sudo chmod 600 '$ENV_FILE'"
-    if [[ -n "${ENV_EXTRA:-}" || ! "$ENV_MODE" =~ ^[0-7]{3,4}$ ]]; then
-        echo "错误: 无法解析 .env 权限" >&2
-        echo "$ENV_REMEDIATION" >&2
-        exit 1
-    fi
-    if [[ "$ENV_OWNER" != "$SERVICE_USER" ]]; then
-        echo "错误: .env 所有者必须是 ${SERVICE_USER}，当前为 $ENV_OWNER" >&2
-        echo "$ENV_REMEDIATION" >&2
-        exit 1
-    fi
-    ENV_MODE_VALUE=$((8#$ENV_MODE))
-    if (( ENV_MODE_VALUE != 0400 && ENV_MODE_VALUE != 0600 )); then
-        echo "错误: .env 权限必须为 0400 或 0600，当前为 $ENV_MODE" >&2
-        echo "$ENV_REMEDIATION" >&2
-        exit 1
-    fi
+
+    check_env_file() {
+        local path="$1" label="$2" required="$3"
+        if [[ ! -f "$path" ]]; then
+            if [[ "$required" == "1" ]]; then
+                echo "错误: 找不到必需的$label: $path" >&2
+                exit 1
+            fi
+            return 0
+        fi
+        local metadata owner mode extra remediation
+        if ! metadata="$("$STAT_BIN" -c '%U %a' -- "$path")"; then
+            echo "错误: 无法读取 $label 的所有者和权限" >&2
+            exit 1
+        fi
+        read -r owner mode extra <<< "$metadata"
+        remediation="修复: sudo chown $SERVICE_USER '$path' && sudo chmod 600 '$path'"
+        if [[ -n "${extra:-}" || ! "$mode" =~ ^[0-7]{3,4}$ ]]; then
+            echo "错误: 无法解析 $label 权限" >&2
+            echo "$remediation" >&2
+            exit 1
+        fi
+        if [[ "$owner" != "$SERVICE_USER" ]]; then
+            echo "错误: $label 所有者必须是 ${SERVICE_USER}，当前为 $owner" >&2
+            echo "$remediation" >&2
+            exit 1
+        fi
+        local mode_value=$((8#$mode))
+        if (( mode_value != 0400 && mode_value != 0600 )); then
+            echo "错误: $label 权限必须为 0400 或 0600，当前为 $mode" >&2
+            echo "$remediation" >&2
+            exit 1
+        fi
+    }
+
+    check_env_file "$ENV_FILE" "环境变量文件 .env" "$needs_cm_env"
+    check_env_file "$UM_ENV_FILE" "环境变量文件 .env.usdm" "$needs_um_env"
 fi
 
 run_python_as_service_user() {
@@ -331,6 +375,12 @@ probe_python_dependencies() {
             kline-web.service)
                 if ! run_python_as_service_user -c 'import web.kline_viewer'; then
                     echo "错误: Python 依赖导入检查失败: import web.kline_viewer" >&2
+                    return 1
+                fi
+                ;;
+            db-driven-trading-usdm*.service)
+                if ! run_python_as_service_user -c 'import data.db_driven_trading'; then
+                    echo "错误: Python 依赖导入检查失败: import data.db_driven_trading" >&2
                     return 1
                 fi
                 ;;

@@ -60,6 +60,20 @@ TradeEngine ──▶ trade_recorder.py ──┬──▶ trade_records 表 (�
 | Web服务 | `web/kline_viewer.py` | K线图/参数展示 |
 | 数据同步 | `scripts/sync_trades_from_binance.py` | 币安历史数据同步 |
 
+### U 本位执行模块（BTCUSDT，默认关闭）
+
+| 模块 | 路径 | 功能 |
+|-----|------|------|
+| 路由校验 | `core/execution_settings.py` | 市场/环境/账户/限额校验，启动时冻结 |
+| U 本位行情 | `exchange_layer/usdm_market.py` | 每分钟 REST 取已收盘 BTCUSDT K 线 |
+| U 本位适配 | `exchange_layer/binance_usdm_exchange.py` | 普通单/条件单/账户/成交适配 |
+| U 本位执行器 | `trade_module/usdm_engine.py` | 单写者下单、持仓管理与订单状态机 |
+| U 本位退出 | `trade_module/usdm_exits.py` | 多档止盈/收盘止损/回撤/超时 |
+| U 本位数值 | `trade_module/usdm_math.py` | Decimal 数量、名义上限与步长取整 |
+| U 本位运行时 | `trade_module/usdm_runtime.py` | 两路行情分发与开仓时效控制 |
+| U 本位账本 | `core/usdm_ledger.py` | 独立 SQLite 账本、成交去重与报表 |
+| U 本位展示 | `web/usdm_views.py` | Web 只读投影（成交/持仓/订单） |
+
 ## 数据库表
 
 ### klines_1m - 原始K线
@@ -160,6 +174,51 @@ systemctl start service-health-check.service
 - 发送失败不记录冷却，下轮重试；某项恢复时发送一次"已恢复"通知
 - 全部正常时静默退出；脚本异常只记日志，退出码恒为 0
 - 冷却状态目录优先级：`HEALTH_STATE_DIR` > `/run/service-health-check` > `data/.health_state/`
+
+## U 本位执行（BTCUSDT）
+
+币本位 V5 信号不变，执行改为 BTCUSDT U 本位（USDT 结算）。**默认关闭**，需显式配置与授权。
+
+### 数据流
+
+```
+币本位指标表 klines_1m_macd_smooth_ma
+        │  （仅信号，不含成交）
+        ▼
+SignalCalculator(V5)  ──▶ 候选信号（UTC 分钟/方向/原因）
+        │
+        ▼
+usdm_runtime.offer_signal ──▶ 候选快照
+        │
+每分钟 REST BTCUSDT K 线 ──▶ usdm_market.MinuteFeed ──▶ 已收盘 Bar
+        │
+        ▼
+usdm_runtime.advance ──▶ usdm_engine.try_open_once / manage_existing
+        │
+        ▼
+binance_usdm_exchange（普通单 + algoOrder 条件单）
+        │
+        ▼
+core/usdm_ledger（独立 SQLite：intents/order_links/positions/fills/checkpoints/income）
+```
+
+### 运行约束
+
+- 一个进程只管一个市场；同一账户的 BTCUSDT 由一个策略独占
+- 开仓时效 `UM_ENTRY_TTL_SECONDS`（默认 10 秒），超时信号作废，不补开
+- 止盈止损基准默认 `FILL_AVG`（U 本位成交均价），可选 `KLINE_CLOSE`
+- 保护止损走 `STOP_MARKET` 条件单（`closePosition=true`，MARK_PRICE 触发）
+- 确认无保护且补挂被明确拒绝时，撤开仓余单并只减仓退出（原因 `unprotected`，已确认启用）
+- 查询失败不等于空仓：失败时保留本地状态并暂停新开仓
+- 资金费由同步脚本补入 `income` 表，Web 交易明细净盈亏不含资金费
+
+### 配置与部署
+
+- 环境文件：币本位 `.env`（`TRADE_MARKET=COIN_M`），U 本位 `.env.usdm`（模板 `.env.usdm.example`）
+- 单元：`db-driven-trading.service`（`--coin-only`）、`db-driven-trading-usdm.service`（`--um-only`）、`db-driven-trading-usdm-live.service`（`--um-only --live`）
+- `--coin-only` / `--um-only` 与 `TRADE_MARKET` 不匹配时进程直接退出，避免误跑另一个市场
+- U 本位单元默认不安装，需 `--only db-driven-trading-usdm.service` 显式安装
+- 详细步骤见 `docs/usdm-runbook.md`
 
 ## 交易记录流程
 

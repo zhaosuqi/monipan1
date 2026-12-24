@@ -1,0 +1,31 @@
+[Unit]
+Description=BTCUSDT USDT-margined data-driven trading service (shadow/testnet)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@SERVICE_USER@
+WorkingDirectory=@PROJECT_ROOT@
+EnvironmentFile=@PROJECT_ROOT@/.env.usdm
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@PYTHON_BIN@ @PROJECT_ROOT@/data/db_driven_trading.py --um-only --silent-startup
+ExecStopPost=@PYTHON_BIN@ @PROJECT_ROOT@/scripts/notify_db_trading_failure.py --unit db-driven-trading-usdm.service --result ${SERVICE_RESULT} --exit-code ${EXIT_CODE} --exit-status ${EXIT_STATUS} --state-file /run/db-driven-trading-usdm/failure-alert
+RuntimeDirectory=db-driven-trading-usdm
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=db-driven-trading-usdm
+
+[Install]
+WantedBy=multi-user.target

@@ -13,6 +13,7 @@ __pycache__/
 # Environments
 .env
 .env.*
+!.env.usdm.example
 .venv/
 venv/
 
@@ -40,3 +41,7 @@ data/*.db-wal
 *.cache/
 core/trading_params.json
 data/*.zip
+data/usdm_*.sqlite3-*
+data/usdm_*.sqlite3.lock
+data/usdm_*_params.json
+data/usdm_*.pause
