@@ -2,9 +2,20 @@
 set -euo pipefail
 
 validate_systemd_version() {
-    local systemd_bin version_output first_line version
+    local systemd_bin version_output first_line version candidate
 
-    if ! systemd_bin="$(command -v systemd)" || [[ -z "$systemd_bin" ]]; then
+    systemd_bin="$(command -v systemd 2>/dev/null || true)"
+    if [[ -z "$systemd_bin" ]]; then
+        # Debian/Ubuntu/CentOS 等发行版的 systemd 本体常位于 /usr/lib/systemd，不在默认 PATH 中
+        for candidate in /usr/lib/systemd/systemd /lib/systemd/systemd /usr/bin/systemd /bin/systemd; do
+            if [[ -x "$candidate" ]]; then
+                systemd_bin="$candidate"
+                break
+            fi
+        done
+    fi
+
+    if [[ -z "$systemd_bin" ]]; then
         echo "错误: 未找到 systemd" >&2
         return 1
     fi
