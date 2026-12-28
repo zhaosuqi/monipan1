@@ -132,44 +132,54 @@ class DBDrivenTrader:
         self.logger.info(f"交易对: {config.SYMBOL}")
         self.logger.info("=" * 60)
 
-        if self.um is None:
-            self._send_startup_notifications()
-        else:
+        self._send_startup_notifications()
+        if self.um is not None:
             self.logger.info("执行市场 BTCUSDT | %s", self.mode)
 
     def _send_startup_notifications(self):
-        """发送仅在系统启动阶段触发的飞书通知。"""
-        if self.silent_startup:
-            self.logger.info("静默启动：已跳过启动阶段飞书通知")
+        """发送启动阶段飞书通知：启动卡片与交易历史报告分开控制。
+
+        - FEISHU_NOTIFY_STARTUP（默认 1）：控制启动卡片，不受 --silent-startup 连坐影响；
+        - --silent-startup 只抑制启动时的交易历史报告（防重启刷屏），U 本位本身无此报告。
+        """
+        notify_card = os.environ.get('FEISHU_NOTIFY_STARTUP', '1').strip().lower() in ('1', 'true', 'yes')
+        if notify_card:
+            try:
+                mode_map = {'live': '实盘', 'testnet': '测试网', 'shadow': '影子'}
+                if self.um is not None:
+                    mode_str = mode_map.get(getattr(self, 'mode', ''), '实盘' if not self.use_testnet else '测试网')
+                    symbol_str = os.environ.get('TRADE_SYMBOL', 'BTCUSDT')
+                else:
+                    mode_str = "测试网" if self.use_testnet else "实盘"
+                    symbol_str = config.SYMBOL
+                exchange_type = os.environ.get('EXCHANGE_TYPE', 'binance_live' if not self.use_testnet else 'binance_testnet')
+                sent = self.feishu_bot.send_system_startup_notification(
+                    system_name="数据驱动交易系统",
+                    mode=mode_str,
+                    symbol=symbol_str,
+                    exchange_type=exchange_type
+                )
+                if not sent:
+                    self.logger.warning("飞书启动卡片通知未发送成功（详见 feishu 日志）")
+            except Exception as e:
+                self.logger.warning(f"飞书启动通知发送失败: {e}")
+
+        # 交易历史报告保持原有静默语义，U 本位无该报告
+        if self.um is not None or self.silent_startup:
+            self.logger.info("已跳过启动时交易历史报告")
             return
 
-        try:
-            mode_str = "测试网" if self.use_testnet else "实盘"
-            exchange_type = os.environ.get('EXCHANGE_TYPE', 'binance_testnet' if self.use_testnet else 'binance_live')
-            self.feishu_bot.send_system_startup_notification(
-                system_name="数据驱动交易系统",
-                mode=mode_str,
-                symbol=config.SYMBOL,
-                exchange_type=exchange_type
-            )
-        except Exception as e:
-            self.logger.warning(f"飞书启动通知发送失败: {e}")
-
-        # 启动时发送一次交易历史报告
-        self.logger.info("=" * 60)
         self.logger.info("📊 准备发送启动时交易历史报告...")
         try:
             self.trade_engine._send_trade_history_report()
             self.logger.info("📊 启动时交易历史报告调用完成")
         except Exception as e:
             self.logger.warning(f"启动时发送交易历史报告失败: {e}", exc_info=True)
-        self.logger.info("=" * 60)
 
     def _report_startup_params(self):
-        """记录首次全量参数，并按启动模式决定是否同步到飞书。"""
-        self.config_reloader.report_all_params(
-            notify_feishu=not self.silent_startup
-        )
+        """记录首次全量参数，并按 FEISHU_NOTIFY_PARAMS（默认 1）决定是否同步到飞书。"""
+        notify = os.environ.get('FEISHU_NOTIFY_PARAMS', '1').strip().lower() in ('1', 'true', 'yes')
+        self.config_reloader.report_all_params(notify_feishu=notify)
     
     def _get_engine(self):
         """获取数据库引擎"""
@@ -534,6 +544,11 @@ class DBDrivenTrader:
 
         # 预加载数据
         self.preload_data()
+
+        # 预热完成后立即输出一次启动参数报告（受 FEISHU_NOTIFY_PARAMS 控制；未开启飞书时只写日志）
+        if not getattr(self, '_params_reported', False):
+            self._params_reported = True
+            self._report_startup_params()
 
         # 首次同步余额
         if self.um:

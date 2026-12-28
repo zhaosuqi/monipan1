@@ -66,7 +66,8 @@ def test_normal_startup_sends_system_and_trade_history_notifications():
     trader.trade_engine._send_trade_history_report.assert_called_once_with()
 
 
-def test_silent_startup_skips_system_and_trade_history_notifications():
+def test_silent_startup_skips_history_report_but_keeps_param_report_control(monkeypatch):
+    monkeypatch.setenv("FEISHU_NOTIFY_STARTUP", "0")
     trader = make_trader(silent_startup=True)
 
     trader._send_startup_notifications()
@@ -75,19 +76,32 @@ def test_silent_startup_skips_system_and_trade_history_notifications():
     trader.trade_engine._send_trade_history_report.assert_not_called()
 
 
+def test_silent_startup_still_sends_startup_card_by_default(monkeypatch):
+    monkeypatch.delenv("FEISHU_NOTIFY_STARTUP", raising=False)
+    trader = make_trader(silent_startup=True)
+
+    trader._send_startup_notifications()
+
+    trader.feishu_bot.send_system_startup_notification.assert_called_once()
+    # --silent-startup 只抑制交易历史报告刷屏
+    trader.trade_engine._send_trade_history_report.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    ("silent_startup", "notify_feishu"),
-    [(False, True), (True, False)],
+    ("env_val", "expected_notify"),
+    [("1", True), (None, True), ("0", False)],
 )
-def test_startup_parameter_report_controls_only_feishu_copy(
-    silent_startup, notify_feishu
-):
-    trader = make_trader(silent_startup=silent_startup)
+def test_startup_parameter_report_uses_env_switch(monkeypatch, env_val, expected_notify):
+    if env_val is None:
+        monkeypatch.delenv("FEISHU_NOTIFY_PARAMS", raising=False)
+    else:
+        monkeypatch.setenv("FEISHU_NOTIFY_PARAMS", env_val)
+    trader = make_trader(silent_startup=True)
 
     trader._report_startup_params()
 
     trader.config_reloader.report_all_params.assert_called_once_with(
-        notify_feishu=notify_feishu
+        notify_feishu=expected_notify
     )
 
 

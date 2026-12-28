@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """飞书通知机器人 - 支持开仓、平仓、止盈等交易事件通知"""
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
@@ -110,19 +111,58 @@ class FeishuBot:
         total = len(self.webhooks)
         for idx, webhook in enumerate(self.webhooks, 1):
             target = f"webhook {idx}/{total}"
-            try:
-                response = requests.post(webhook, json=data, timeout=5)
-                if response.status_code == 200:
-                    self.logger.debug(f"飞书{desc}发送成功 ({target})")
-                else:
+            for attempt in (1, 2):
+                try:
+                    response = requests.post(webhook, json=data, timeout=5)
+                    body = None
+                    try:
+                        body = response.json()
+                    except Exception:
+                        body = None
+
+                    # 飞书自定义机器人业务错误（限流、关键词拦截、卡片字段非法等）也返回 HTTP 200，
+                    # 必须检查 body 里的 code / StatusCode，不能只看 HTTP 200 就当作成功。
+                    if response.status_code != 200:
+                        ok = False
+                        code = None
+                        msg = f"HTTP {response.status_code}"
+                    elif isinstance(body, dict):
+                        code = body.get('code', body.get('StatusCode', 0))
+                        msg = str(body.get('msg') or body.get('StatusMessage') or '')
+                        ok = code in (0, '0', None)
+                    else:
+                        ok = True
+                        code = None
+                        msg = ''
+
+                    if ok:
+                        self.logger.debug(f"飞书{desc}发送成功 ({target})")
+                        break
+
+                    msg_lower = msg.lower()
+                    is_rate_limit = (
+                        response.status_code == 429
+                        or code in (9499, 11232)
+                        or 'rate limit' in msg_lower
+                        or 'too many' in msg_lower
+                    )
+                    if is_rate_limit and attempt == 1:
+                        self.logger.warning(
+                            f"飞书{desc}触发平台限流 ({target}): code={code} msg={msg}，2 秒后重试一次"
+                        )
+                        time.sleep(2)
+                        continue
+
                     self.logger.error(
-                        f"飞书{desc}发送失败 ({target}): "
-                        f"{response.status_code}, {response.text}"
+                        f"飞书{desc}发送失败/被拒 ({target}): HTTP={response.status_code} "
+                        f"code={code} msg={msg} body={response.text[:300]}"
                     )
                     all_ok = False
-            except Exception as e:
-                self.logger.error(f"飞书{desc}发送异常 ({target}): {e}")
-                all_ok = False
+                    break
+                except Exception as e:
+                    self.logger.error(f"飞书{desc}发送异常 ({target}): {e}")
+                    all_ok = False
+                    break
         return all_ok
 
     def _send_rich_card(self, card: Dict) -> bool:

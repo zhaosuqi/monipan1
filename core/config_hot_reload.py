@@ -304,8 +304,11 @@ class ConfigHotReloader:
             lines.append(f"参数文件：trading_params.json")
 
             message = "\n".join(lines)
-            self.feishu_bot.send_message(message)
-            self.logger.info("飞书参数变更通知已发送")
+            sent = self.feishu_bot.send_message(message, category='alert')
+            if sent:
+                self.logger.info("飞书参数变更通知已发送")
+            else:
+                self.logger.warning("飞书参数变更通知未发送成功（被过滤或飞书接口拒绝，详见 feishu 日志）")
 
         except Exception as e:
             self.logger.error(f"发送飞书参数变更通知失败: {e}")
@@ -348,20 +351,30 @@ class ConfigHotReloader:
 
         try:
             now_str = datetime.now(TZ_EAST8).strftime("%Y-%m-%d %H:%M:%S")
-            lines = [
-                f"📋 交易参数全量报告",
-                f"时间：{now_str}",
-                f"参数数量：{len(params)} 个",
-                f"{'─' * 30}",
-            ]
-            for key in sorted(params.keys()):
-                lines.append(f"• {key} = {self._format_value(params[key])}")
-            lines.append(f"{'─' * 30}")
-            lines.append(f"参数文件：trading_params.json")
+            keys = sorted(params.keys())
+            chunk_size = 80
+            chunks = [keys[i:i + chunk_size] for i in range(0, len(keys), chunk_size)] or [[]]
 
-            message = "\n".join(lines)
-            self.feishu_bot.send_message(message)
-            self.logger.info("飞书全量参数报告已发送")
+            all_sent = True
+            for idx, chunk in enumerate(chunks, 1):
+                lines = [
+                    f"📋 交易参数全量报告（共 {len(params)} 个，第 {idx}/{len(chunks)} 段）",
+                    f"时间：{now_str}",
+                    f"{'─' * 30}",
+                ]
+                for key in chunk:
+                    lines.append(f"• {key} = {self._format_value(params[key])}")
+                lines.append(f"{'─' * 30}")
+                lines.append(f"参数文件：trading_params.json")
+
+                message = "\n".join(lines)
+                ok = self.feishu_bot.send_message(message, category='alert')
+                if not ok:
+                    all_sent = False
+                    self.logger.warning(f"飞书全量参数报告第 {idx}/{len(chunks)} 段未发送成功")
+
+            if all_sent:
+                self.logger.info("飞书全量参数报告已发送")
         except Exception as e:
             self.logger.error(f"发送飞书全量参数报告失败: {e}")
 
