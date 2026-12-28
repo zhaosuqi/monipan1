@@ -253,98 +253,96 @@ class DBDrivenTrader:
         """检查是否需要同步余额"""
         return time.time() - self.last_balance_sync >= BALANCE_SYNC_INTERVAL
     
+    # (tracker字段名, 行数据列名)，与原逐字段 tracker.update 映射完全一致
+    WARMUP_TRACKER_FIELDS = (
+        ('macd15m', 'macd15m'), ('dif15m', 'dif15m'), ('dea15m', 'dea15m'),
+        ('macd15m_2', 'macd15m'), ('dif15m_2', 'dif15m'), ('dea15m_2', 'dea15m'),
+        ('macd1h', 'macd1h'), ('dif1h', 'dif1h'), ('dea1h', 'dea1h'),
+        ('macd1h_2', 'macd1h'), ('dif1h_2', 'dif1h'), ('dea1h_2', 'dea1h'),
+        ('macd4h', 'macd4h'), ('dif4h', 'dif4h'), ('dea4h', 'dea4h'),
+        ('macd4h_2', 'macd4h'), ('dif4h_2', 'dif4h'), ('dea4h_2', 'dea4h'),
+        ('macd1d', 'macd1d'), ('dif1d', 'dif1d'), ('dea1d', 'dea1d'),
+        ('macd1d_2', 'macd1d'), ('dif1d_2', 'dif1d'), ('dea1d_2', 'dea1d'),
+    )
+
     def preload_data(self) -> pd.DataFrame:
         """
         预加载最后N条数据用于初始化信号计算器
-        
+
         Returns:
             DataFrame: 预加载的数据
         """
-        self.logger.info(f"预加载最后 {PRELOAD_COUNT} 条数据...")
-        
+        preload_count = int(os.environ.get('PRELOAD_COUNT', PRELOAD_COUNT))
+        self.logger.info(f"预加载最后 {preload_count} 条数据...")
+
         with self.engine.connect() as conn:
             query = text(f"""
                 SELECT * FROM klines_1m_macd_smooth_ma
                 ORDER BY open_time DESC
-                LIMIT {PRELOAD_COUNT}
+                LIMIT {preload_count}
             """)
             df = pd.read_sql(query, conn)
-        
+
         if df.empty:
             self.logger.warning("没有找到预加载数据")
             return df
-        
+
         # 按时间升序排列
         df = df.sort_values('open_time').reset_index(drop=True)
-        
+
         self.logger.info(f"预加载了 {len(df)} 条数据")
         self.logger.info(f"  时间范围: {df['open_time'].iloc[0]} ~ {df['open_time'].iloc[-1]}")
-        
+
         # 记录最后处理的时间（直接使用数据库中的原始格式）
         last_time_raw = df['open_time'].iloc[-1]
         # 直接转换为字符串，保持数据库格式
         self.last_processed_time = str(last_time_raw).replace('T', ' ')[:19]
-        
+
         self.logger.info(f"  最后处理时间（标准化）: {self.last_processed_time}")
-        
-        # 预热信号计算器（更新移动平均值）
+
+        # 预热信号计算器（批量写入滚动窗口样本，避免每次重算全量 DataFrame）
+        start_ts = time.time()
         self.logger.info("预热信号计算器...")
-        for idx, row in df.iterrows():
-            row_dict = row.to_dict()
-            # 只更新移动平均值，不生成信号
-            self._warm_up_signal_calculator(row_dict)
-            
+        timestamps = pd.to_datetime(df['open_time'])
+        records = df.to_dict('records')
+        total = len(records)
+        tracker = self.signal_calculator.time_rolling_tracker
+        for i, (ts, row_dict) in enumerate(zip(timestamps, records), 1):
+            # 只更新移动平均值样本队列，不生成信号
+            self._warm_up_signal_calculator(row_dict, ts=ts, _tracker=tracker)
+
             # 更新价格历史
             close_price = row_dict.get('close', 0)
-            if close_price > 0:
+            if close_price is not None and pd.notna(close_price) and close_price > 0:
                 self.price_history.append(close_price)
                 if len(self.price_history) > self.max_price_history:
                     self.price_history.pop(0)
-            
+
             self.prev_row = row_dict
             self.rowList.append(row_dict)
-        
-        self.logger.info("✓ 预热完成")
+            if i % 2000 == 0 and i < total:
+                self.logger.info(f"预热进度: {i}/{total}（已耗时 {time.time() - start_ts:.2f} 秒）")
+
+        self.logger.info(f"✓ 预热完成（耗时 {time.time() - start_ts:.2f} 秒）")
         return df
-    
-    def _warm_up_signal_calculator(self, row: Dict):
-        """预热信号计算器（只更新移动平均值）"""
-        ts = pd.to_datetime(row.get('open_time'))
-        
-        # 更新各个指标的移动平均值
-        tracker = self.signal_calculator.time_rolling_tracker
-        
-        # 15分钟指标
-        tracker.update('macd15m', ts, row.get('macd15m', 0))
-        tracker.update('dif15m', ts, row.get('dif15m', 0))
-        tracker.update('dea15m', ts, row.get('dea15m', 0))
-        tracker.update('macd15m_2', ts, row.get('macd15m', 0))
-        tracker.update('dif15m_2', ts, row.get('dif15m', 0))
-        tracker.update('dea15m_2', ts, row.get('dea15m', 0))
-        
-        # 1小时指标
-        tracker.update('macd1h', ts, row.get('macd1h', 0))
-        tracker.update('dif1h', ts, row.get('dif1h', 0))
-        tracker.update('dea1h', ts, row.get('dea1h', 0))
-        tracker.update('macd1h_2', ts, row.get('macd1h', 0))
-        tracker.update('dif1h_2', ts, row.get('dif1h', 0))
-        tracker.update('dea1h_2', ts, row.get('dea1h', 0))
-        
-        # 4小时指标
-        tracker.update('macd4h', ts, row.get('macd4h', 0))
-        tracker.update('dif4h', ts, row.get('dif4h', 0))
-        tracker.update('dea4h', ts, row.get('dea4h', 0))
-        tracker.update('macd4h_2', ts, row.get('macd4h', 0))
-        tracker.update('dif4h_2', ts, row.get('dif4h', 0))
-        tracker.update('dea4h_2', ts, row.get('dea4h', 0))
-        
-        # 1天指标
-        tracker.update('macd1d', ts, row.get('macd1d', 0))
-        tracker.update('dif1d', ts, row.get('dif1d', 0))
-        tracker.update('dea1d', ts, row.get('dea1d', 0))
-        tracker.update('macd1d_2', ts, row.get('macd1d', 0))
-        tracker.update('dif1d_2', ts, row.get('dif1d', 0))
-        tracker.update('dea1d_2', ts, row.get('dea1d', 0))
+
+    def _warm_up_signal_calculator(self, row: Dict, ts=None, _tracker=None):
+        """预热信号计算器：直接向 tracker 队列追加样本（与 update 入队副作用完全等价）。
+
+        原实现对每行 24 个指标各调用一次 tracker.update()，每次把全量历史转成
+        DataFrame 重算 rolling 均值并丢弃结果，复杂度 O(N^2)，6000 条需 15~40 分钟。
+        预热返回值未被使用，最终状态完全由 times/values 队列决定，故直接入队即可。
+        """
+        if ts is None:
+            ts = pd.to_datetime(row.get('open_time'))
+        tracker = _tracker if _tracker is not None else self.signal_calculator.time_rolling_tracker
+
+        for field_name, col_name in self.WARMUP_TRACKER_FIELDS:
+            if field_name not in tracker.data:
+                tracker.init_field(field_name, 60)
+            data_dict = tracker.data[field_name]
+            data_dict['times'].append(ts)
+            data_dict['values'].append(row.get(col_name, 0))
     
     def get_new_data(self) -> List[Dict]:
         """
@@ -467,16 +465,76 @@ class DBDrivenTrader:
         else:
             SignalCalculator.export_signal_params()
 
+    def _ensure_db_integrity(self):
+        """启动信号循环前检查信号库完整性与 K 线连续性，不连续/滞后先自动修复。
+
+        修复未通过时周期重试（期间 U 本位 run_orders 线程仍在独立保护已有仓位），
+        确保不会拿断档或陈旧的指标数据生成开仓信号。
+        """
+        if os.environ.get('SKIP_DB_INTEGRITY_CHECK', '0').strip().lower() in ('1', 'true', 'yes'):
+            self.logger.warning('SKIP_DB_INTEGRITY_CHECK 已开启，跳过启动数据库完整性检查')
+            return
+
+        from data.startup_db_integrity import StartupDBIntegrityChecker, resolve_sqlite_path
+
+        db_uri = os.environ.get('DB_URI') or 'sqlite:///data/klines.db'
+        db_path = resolve_sqlite_path(db_uri)
+        if db_path is None:
+            self.logger.warning('DB_URI=%s 非本地 SQLite，跳过启动自动完整性修复（请人工保证数据连续）', db_uri)
+            return
+
+        preload_count = int(os.environ.get('PRELOAD_COUNT', PRELOAD_COUNT))
+        check_minutes = int(os.environ.get('DB_INTEGRITY_CHECK_MINUTES', max(12000, preload_count * 2)))
+        stale_minutes = int(os.environ.get('DB_INTEGRITY_STALE_MINUTES', '5'))
+        retry_seconds = max(5, int(os.environ.get('DB_INTEGRITY_RETRY_SECONDS', '30')))
+        checker = StartupDBIntegrityChecker(
+            db_path,
+            symbol=os.environ.get('SYMBOL', 'BTCUSD_PERP') or 'BTCUSD_PERP',
+            check_minutes=check_minutes,
+            stale_minutes=stale_minutes,
+        )
+
+        last_alert = None
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                ok, actions, msg = checker.check_and_repair()
+            except Exception as exc:
+                self.logger.exception('启动数据库完整性检查/修复出现异常')
+                ok, actions, msg = False, [], f'{type(exc).__name__}: {exc}'
+            if ok:
+                return
+
+            self.logger.error(
+                '信号数据库完整性校验未通过（第 %d 次），%d 秒后重试（期间已有持仓继续由执行线程保护）: %s',
+                attempt, retry_seconds, msg,
+            )
+            now_mono = time.monotonic()
+            if last_alert is None or now_mono - last_alert >= 300:
+                last_alert = now_mono
+                try:
+                    self.feishu_bot.send_message(
+                        f'交易启动前数据库完整性异常，正在自动修复重试中（第 {attempt} 次）\n原因: {msg}',
+                        category='alert',
+                    )
+                except Exception:
+                    pass
+            time.sleep(retry_seconds)
+
     def _run(self):
         """运行交易循环"""
         self.logger.info("=" * 60)
         self.logger.info("启动数据驱动交易系统")
         self.logger.info(f"启动时间: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC")
         self.logger.info("=" * 60)
-        
+
+        # 启动完整性检查：不连续/滞后先修复，通过后再预热
+        self._ensure_db_integrity()
+
         # 预加载数据
         self.preload_data()
-        
+
         # 首次同步余额
         if self.um:
             self.um.warmed.set()
@@ -489,36 +547,51 @@ class DBDrivenTrader:
             self.logger.info("已导出当前执行环境参数")
         except Exception as e:
             self.logger.warning(f"导出运行时参数失败: {e}")
-        
+
         self.logger.info("开始监控数据库...")
         self.logger.info(f"最后处理时间: {self.last_processed_time}")
         self.logger.info("按 Ctrl+C 停止")
-        
+
+        last_loop_alert = None
         try:
             while True:
-                # 获取新数据
-                new_data = self.get_new_data()
-                
-                if new_data:
-                    self.logger.info(f"发现 {len(new_data)} 条新数据")
-                    for row in new_data:
-                        self.process_new_data(row)
-                
-                # 定时同步余额
-                if self.um is None and self._should_sync_balance():
-                    self.sync_balance()
+                try:
+                    # 获取新数据
+                    new_data = self.get_new_data()
 
-                # 检查交易参数热更新（内部自带 60 秒节流）
-                if self.config_reloader.check_and_reload():
-                    # 热更新后重新导出运行时参数（供Web读取）
-                    try:
-                        self._export_params()
-                    except Exception:
-                        pass
+                    if new_data:
+                        self.logger.info(f"发现 {len(new_data)} 条新数据")
+                        for row in new_data:
+                            self.process_new_data(row)
 
-                # 等待下一次轮询
-                time.sleep(POLL_INTERVAL)
-                
+                    # 定时同步余额
+                    if self.um is None and self._should_sync_balance():
+                        self.sync_balance()
+
+                    # 检查交易参数热更新（内部自带 60 秒节流）
+                    if self.config_reloader.check_and_reload():
+                        # 热更新后重新导出运行时参数（供Web读取）
+                        try:
+                            self._export_params()
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    # 信号源/指标数据异常不能拖垮整个进程（避免连带中断 U 本位持仓保护线程）
+                    self.logger.exception(f"信号循环本轮异常（跳过本轮，继续运行）: {exc}")
+                    now_mono = time.monotonic()
+                    if last_loop_alert is None or now_mono - last_loop_alert >= 300:
+                        last_loop_alert = now_mono
+                        try:
+                            self.feishu_bot.send_message(
+                                f'信号读取/计算异常，暂停新开信号推送，持仓保护继续运行: {type(exc).__name__}: {exc}',
+                                category='alert',
+                            )
+                        except Exception:
+                            pass
+                finally:
+                    # 等待下一次轮询
+                    time.sleep(POLL_INTERVAL)
+
         except KeyboardInterrupt:
             self.logger.info("\n停止交易系统")
             if self.um is None:

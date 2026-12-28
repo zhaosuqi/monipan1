@@ -3,6 +3,7 @@ from decimal import Decimal as D
 import time
 
 from core.usdm_ledger import uid
+from core.logger import get_logger
 from exchange_layer.binance_usdm_exchange import (
     SYMBOL,
     Rejected,
@@ -13,6 +14,8 @@ from exchange_layer.binance_usdm_exchange import (
 )
 from .usdm_math import size_btc, step_value, maker_limit
 from .usdm_exits import stop_line, manage, target
+
+log = get_logger(__name__)
 
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED", "FINISHED"}
 
@@ -387,6 +390,11 @@ class Engine:
             self.blocked = now // 60000 * 60000 - 60000
             s.update(phase="CLOSED", closed_ms=now, blocked=self.blocked)
             self.save()
+            # 预挂止盈/交易所硬止损成交导致无仓时也要发平仓通知；持久化标记保证重启不重发
+            if not s.get("close_notified") and (filled > 0 or s.get("entry_ms") or s.get("qty")):
+                s["close_notified"] = True
+                self.save()
+                self._notify_position_closed(s.get("exit") or "external")
             return
         side, qty, avg = pos
         closed = sum(
@@ -413,6 +421,105 @@ class Engine:
         if not s.get("exit"):
             self.ensure_tp()
         self.collect()
+
+    def _notify_position_closed(self, reason: str) -> None:
+        """汇总账本成交明细，发送一次平仓结果通知（失败只记日志，不影响状态机）。"""
+        try:
+            s = self.state
+            reason_labels = {
+                "tp": "止盈平仓",
+                "stop_loss": "止损平仓（保护止损触发）",
+                "stop_loss_close": "止损平仓（收盘价止损）",
+                "drawdown": "回撤平仓",
+                "timeout_close": "超时平仓",
+                "unprotected": "无保护退出平仓",
+                "external": "外部平仓/平仓单成交",
+            }
+            label = reason_labels.get(reason, f"平仓（{reason}）")
+            side_cn = "多仓" if s.get("side") == "long" else "空仓"
+
+            close_ids = set()
+            all_ids = set()
+            for o in s.get("orders", []):
+                oid = o.get("actual") if o["kind"] == "algo" else o.get("oid")
+                if oid:
+                    all_ids.add(str(oid))
+                    if o["role"] in ("sl", "tp", "close"):
+                        close_ids.add(str(oid))
+
+            close_qty = D(0)
+            close_notional = D(0)
+            gross_pnl = D(0)
+            fees_usdt = D(0)
+            other_fees = {}
+            estimated = False
+
+            if all_ids:
+                placeholders = ",".join("?" for _ in all_ids)
+                rows = self.ledger.db.execute(
+                    f"SELECT order_id, qty, price, realized_usdt, fee, fee_asset FROM fills "
+                    f"WHERE symbol=? AND order_id IN ({placeholders})",
+                    (SYMBOL, *sorted(all_ids)),
+                ).fetchall()
+                for order_id, qty_s, price_s, pnl_s, fee_s, fee_asset in rows:
+                    try:
+                        q = D(str(qty_s or 0))
+                        p = D(str(price_s or 0))
+                        fee_v = D(str(fee_s or 0))
+                        if order_id in close_ids:
+                            close_qty += q
+                            close_notional += q * p
+                            gross_pnl += D(str(pnl_s or 0))
+                        if fee_asset == "USDT":
+                            fees_usdt += fee_v
+                        elif fee_v:
+                            other_fees[fee_asset] = other_fees.get(fee_asset, D(0)) + fee_v
+                    except Exception:
+                        continue
+
+            close_avg = close_notional / close_qty if close_qty > 0 else None
+            if close_avg is None:
+                # 成交回报暂缺时的兜底估算（标注估算，不误报精确值）
+                estimated = True
+                entry_est = D(str(s.get("avg") or 0))
+                close_est = None
+                for o in reversed(s.get("orders", [])):
+                    if o["role"] in ("tp", "close"):
+                        cand = o.get("avg") or o.get("price")
+                        if cand and D(str(cand)) > 0:
+                            close_est = D(str(cand))
+                            break
+                close_avg = close_est if close_est is not None else entry_est
+                close_qty = D(str(s.get("qty") or 0))
+                direction = D(1) if s.get("side") == "long" else D(-1)
+                gross_pnl = (close_avg - entry_est) * close_qty * direction
+
+            net_usdt = gross_pnl - fees_usdt
+            entry_price_txt = str(s.get("avg", "?"))
+            close_price_txt = f"{close_avg:.2f}" if close_avg is not None else "?"
+
+            dur_txt = "?"
+            if s.get("entry_ms") and s.get("closed_ms") and s["closed_ms"] >= s["entry_ms"]:
+                secs = int((s["closed_ms"] - s["entry_ms"]) // 1000)
+                dur_txt = f"{secs // 3600}h{(secs % 3600) // 60}m"
+
+            lines = [
+                f"{label} | {side_cn} | 持仓时长 {dur_txt}",
+                f"入场均价 {entry_price_txt} → 出场均价 {close_price_txt} | 平仓量 {close_qty} BTC",
+            ]
+            if estimated:
+                lines.append(f"盈亏估算 {gross_pnl:+.2f} USDT（成交回报待核对，未计手续费）")
+            else:
+                lines.append(
+                    f"毛盈亏 {gross_pnl:+.2f} USDT | 手续费 -{fees_usdt:.2f} USDT | 净盈亏 {net_usdt:+.2f} USDT"
+                )
+            if other_fees:
+                fees_txt = ", ".join(f"{k}: {v}" for k, v in other_fees.items())
+                lines.append(f"另有未折算手续费: {fees_txt}")
+
+            self.notify("\n".join(lines))
+        except Exception as exc:
+            log.warning("发送 U 本位平仓通知失败（不影响平仓状态）: %s", exc)
 
     def reconcile_due(self):
         if time.monotonic() < self.due:
