@@ -169,7 +169,7 @@ class _SQLiteKlineRepairer:
                          taker_buy_base, taker_buy_quote)
                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
-                            k["symbol"], k["interval"], k["open_time"].strftime("%Y-%m-%d %H:%M:%S"),
+                            k["symbol"], k["interval"], k["open_time"].strftime("%Y-%m-%dT%H:%M:%S"),
                             k["open"], k["high"], k["low"], k["close"], k["volume"],
                             k["close_time"].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
                             k["quote_asset_volume"], k["number_of_trades"],

@@ -282,8 +282,8 @@ def compute_and_insert_indicators(engine, missing_times):
     
     print(f"加载了 {len(df)} 条记录")
     
-    # 转换时间格式
-    df["open_time"] = pd.to_datetime(df["open_time"], utc=True)
+    # 转换时间格式（兼容库内同时存在 'T' 与空格分隔的历史数据）
+    df["open_time"] = pd.to_datetime(df["open_time"], utc=True, format="mixed")
     df = df.set_index("open_time").sort_index()
     # 去除重复
     df = df[~df.index.duplicated(keep="last")]
