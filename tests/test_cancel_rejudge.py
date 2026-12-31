@@ -304,3 +304,43 @@ def test_coin_single_row_and_usdm_keep_normal_behavior():
     # U 本位：异步执行器由 offer_signal 只保留最新一根，逐行原样处理
     trader.um = Mock()
     assert [ex for _, ex in trader._plan_process_rows(one * 3)] == [True, True, True]
+
+
+def test_usdm_no_info_log_when_no_candidate_signal(tmp_path, caplog):
+    """策略未给出候选信号（signal=None）属常态，不应打印 INFO 噪音日志。"""
+    from trade_module.usdm_runtime import Runtime
+    from core.execution_settings import Settings
+    from trade_module.usdm_engine import Engine
+    from core.usdm_ledger import Ledger
+
+    st = Settings("testnet", tmp_path / "r.db", 10000, "FILL_AVG", D(4000))
+    ledger = Ledger(st.path)
+    cfg = NS()
+    engine = Mock()
+    engine.reconcile_due = Mock()
+    engine.timeout = Mock()
+    engine.ready = True
+    engine.flat = True
+    engine.last_bar = None
+    engine.manage_existing = Mock()
+
+    rt = Runtime.__new__(Runtime)
+    rt.engine = engine
+    clock = Mock()
+    clock.now_ms.return_value = 181000
+    rt.clock = clock
+    rt.settings = st
+    rt.minute = 120000
+    rt.bar = Bar(120000, *map(D, ["80000"] * 4))
+    rt.signal = None
+    rt.tried = None
+    rt._last_skip_key = None
+    rt.warmed = Event()
+    rt.warmed.set()
+
+    import logging
+    with caplog.at_level(logging.INFO, logger="trade_module.usdm_runtime"):
+        rt.advance()
+
+    assert not any("信号未执行原因" in r.getMessage() for r in caplog.records)
+    ledger.close()

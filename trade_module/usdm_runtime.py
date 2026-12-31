@@ -140,7 +140,8 @@ class Runtime:
             self.tried = bar.start
             e.try_open_once(signal, bar)
         else:
-            if not self.warmed.is_set():
+            if not self.warmed.is_set() or signal is None:
+                # 无候选信号是常态，不打印 INFO 噪音；只有存在候选但没执行才说明原因
                 return
             reason = self._skip_reason(bar, signal, e)
             key = (bar.start if bar else 0, reason)
