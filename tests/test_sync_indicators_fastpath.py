@@ -348,3 +348,71 @@ def test_get_missing_times_t_format_klines_no_false_positive(tmp_path):
         for s in deleted:
             c.exec_driver_sql("DELETE FROM klines_1m_macd_smooth_ma WHERE open_time = ?", (s,))
     assert sorted(mod.get_missing_times(e)) == sorted(deleted)
+
+
+def test_watch_loop_event_driven_and_fallback(monkeypatch, tmp_path):
+    """验证：启动同步一次；marker 不变不重复同步；新行到达立即同步（不等定时）；兜底每秒只跑一次。"""
+    calls = []
+    state = {"marker": (10, "2026-12-31 02:00:00"), "step": 0, "now": datetime(2026, 12, 31, 2, 5, 10, tzinfo=timezone.utc)}
+
+    class FakeDT:
+        @staticmethod
+        def now(tz=None):
+            return state["now"]
+
+    monkeypatch.setattr(mod, "get_engine", lambda: object())
+    monkeypatch.setattr(mod, "_latest_kline_marker", lambda engine: state["marker"])
+    monkeypatch.setattr(mod, "run_sync", lambda: calls.append(len(calls)))
+    monkeypatch.setattr(mod, "datetime", FakeDT)
+
+    def fake_sleep(_s):
+        s = state["step"]
+        state["step"] += 1
+        if s == 0:
+            pass  # 第2轮 marker 不变（:11 非兜底）不应触发
+            state["now"] = datetime(2026, 12, 31, 2, 5, 11, tzinfo=timezone.utc)
+        elif s == 1:
+            # 第3轮新 K 行落库（非兜底秒 :12）→ 应立即触发！
+            state["marker"] = (11, "2026-12-31 02:05:00")
+            state["now"] = datetime(2026, 12, 31, 2, 5, 12, tzinfo=timezone.utc)
+        elif s == 2:
+            # 第4轮到兜底秒 :15（marker 不变）→ 兜底触发一次
+            state["now"] = datetime(2026, 12, 31, 2, 5, 15, tzinfo=timezone.utc)
+        elif s == 3:
+            # 第5轮仍在同一秒 :15 → 不应重复兜底
+            state["now"] = datetime(2026, 12, 31, 2, 5, 15, tzinfo=timezone.utc)
+        elif s == 4:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(mod.time, "sleep", fake_sleep)
+    mod.run_watch_loop()
+
+    # 第1轮启动(1) + 第3轮新行事件(1) + 第4轮兜底(1) = 3 次
+    assert len(calls) == 3, f"期望恰好触发3次，实际 {len(calls)} 次"
+
+
+def test_run_loop_mode_dispatch(monkeypatch):
+    called = []
+    monkeypatch.setattr(mod, "run_watch_loop", lambda: called.append("watch"))
+    monkeypatch.setattr(mod, "run_timer_loop", lambda: called.append("timer"))
+
+    monkeypatch.delenv("SYNC_TRIGGER_MODE", raising=False)
+    mod.run_loop()
+    assert called == ["watch"], "未设置环境变量时应默认走监听模式"
+
+    monkeypatch.setenv("SYNC_TRIGGER_MODE", "timer")
+    mod.run_loop()
+    assert called == ["watch", "timer"]
+
+
+def test_latest_kline_marker_real_sqlite(tmp_path):
+    e = create_engine(f"sqlite:///{tmp_path / 'mk.db'}")
+    with e.begin() as c:
+        c.exec_driver_sql("CREATE TABLE klines_1m (open_time TEXT PRIMARY KEY, close REAL)")
+        c.exec_driver_sql("INSERT INTO klines_1m VALUES ('2026-12-31T01:00:00', 1.0)")
+    m1 = mod._latest_kline_marker(e)
+    with e.begin() as c:
+        # 'T' 格式字符串字典序大于空格格式，但 rowid 必须取真正最新插入的行
+        c.exec_driver_sql("INSERT INTO klines_1m VALUES ('2026-12-31 01:01:00', 1.0)")
+    m2 = mod._latest_kline_marker(e)
+    assert m1 != m2 and m2[1] == "2026-12-31 01:01:00"

@@ -625,41 +625,114 @@ def wait_for_next_trigger():
         return datetime.now(timezone.utc).second
 
 
-def run_loop():
-    """持续运行模式"""
+def run_timer_loop():
+    """固定秒数触发模式（SYNC_TRIGGER_MODE=timer 时使用，作为回退方案）"""
     print("=" * 50)
-    print("MACD 指标同步工具 - 持续运行模式")
+    print("MACD 指标同步工具 - 持续运行模式（定时模式）")
     print("=" * 50)
     print(f"启动时间: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC")
     print(f"触发秒数: {TRIGGER_SECONDS}")
     print("按 Ctrl+C 停止")
     print("=" * 50)
-    
-    last_run_minute = -1
-    last_run_second = -1
-    
+
+    last_run_key = None
+
     try:
         while True:
             now = datetime.now(timezone.utc)
-            current_minute = now.minute
             current_second = now.second
-            
-            # 检查是否在触发秒数，并且这个(分钟,秒)组合还没执行过
+
             if current_second in TRIGGER_SECONDS:
-                run_key = (current_minute, current_second)
-                if (current_minute, current_second) != (last_run_minute, last_run_second):
-                    last_run_minute = current_minute
-                    last_run_second = current_second
+                run_key = (now.hour, now.minute, current_second)
+                if run_key != last_run_key:
+                    last_run_key = run_key
                     try:
                         run_sync()
                     except Exception as e:
                         print(f"❌ 同步出错: {e}")
-            
-            # 等待下一个触发点
+
             wait_for_next_trigger()
-            
+
     except KeyboardInterrupt:
         print("\n\n停止运行")
+
+
+# 监听模式参数：0.1s 轻查询最新一行标识；定时兜底秒防止漏触发并做窗口缺口自愈
+WATCH_POLL_SECONDS = 0.1
+FALLBACK_TRIGGER_SECONDS = [15, 35, 50]
+
+
+def _latest_kline_marker(engine):
+    """读取最新插入行的 (rowid, open_time) 标识。
+
+    走 rowid 索引只取末尾一行（<0.2ms），且元组比较不受 open_time 混合格式影响。
+    """
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT rowid, open_time FROM klines_1m ORDER BY rowid DESC LIMIT 1"
+        )).fetchone()
+    return (row[0], str(row[1])) if row else None
+
+
+def run_watch_loop():
+    """入库监听模式（默认）：检测到新 K 行提交立即同步 + 定时兜底。
+
+    只负责调度触发，真正的补数逻辑仍由 run_sync() 内的差集幂等完成，通知/唤醒本身丢失也不丢数据。
+    """
+    engine = get_engine()
+    print("=" * 50)
+    print("MACD 指标同步工具 - 持续运行模式（入库监听 + 定时兜底）")
+    print("=" * 50)
+    print(f"启动时间: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC")
+    print(f"监听间隔: {WATCH_POLL_SECONDS}s, 定时兜底秒数: {FALLBACK_TRIGGER_SECONDS}")
+    print("按 Ctrl+C 停止")
+    print("=" * 50)
+
+    last_marker = None
+    last_fallback_key = None
+    initialized = False
+
+    try:
+        while True:
+            try:
+                now = datetime.now(timezone.utc)
+                fb_key = (now.hour, now.minute, now.second)
+                is_fallback = now.second in FALLBACK_TRIGGER_SECONDS and fb_key != last_fallback_key
+                if is_fallback:
+                    last_fallback_key = fb_key
+
+                marker = _latest_kline_marker(engine)
+                has_new = marker is not None and marker != last_marker
+
+                if not initialized or has_new or is_fallback:
+                    try:
+                        run_sync()
+                    except Exception as sync_err:
+                        print(f"❌ 同步出错: {sync_err}")
+                    initialized = True
+                    # 同步完成后重新对齐基准（运行期间新落库的行下一轮会立即感知）
+                    try:
+                        last_marker = _latest_kline_marker(engine)
+                    except Exception:
+                        last_marker = marker
+                    now_after = datetime.now(timezone.utc)
+                    if now_after.second in FALLBACK_TRIGGER_SECONDS:
+                        last_fallback_key = (now_after.hour, now_after.minute, now_after.second)
+            except Exception as exc:
+                print(f"❌ 监听循环异常: {exc}")
+                time.sleep(1.0)
+
+            time.sleep(WATCH_POLL_SECONDS)
+    except KeyboardInterrupt:
+        print("\n\n停止运行")
+
+
+def run_loop():
+    """持续运行入口：默认入库监听模式；设置 SYNC_TRIGGER_MODE=timer 回退固定秒数触发"""
+    if os.getenv("SYNC_TRIGGER_MODE", "watch").strip().lower() == "timer":
+        run_timer_loop()
+    else:
+        run_watch_loop()
 
 
 def main():
