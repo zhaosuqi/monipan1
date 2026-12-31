@@ -304,3 +304,47 @@ def test_run_sync_end_to_end_no_error_and_heals(tmp_path, monkeypatch):
     df3 = _dump_ind(e)
     assert len(df3) == len(df1), "run_sync 应自动补回窗口内缺失行"
     assert victim in set(df3["open_time"])
+
+
+def test_get_missing_times_t_format_klines_no_false_positive(tmp_path):
+    """复现线上格式：klines_1m 全为 'T' 格式、指标表为空格格式且窗口起点落在同一天 → 补齐后不得假报缺失。"""
+    e = create_engine(f"sqlite:///{tmp_path / 't_fmt.db'}")
+    mod.ensure_table_exists(e)
+    base = pd.date_range("2026-12-30 00:00:00", periods=30 * 60, freq="1min")  # 00:00 起 30 小时到次日 06:00
+    with e.begin() as c:
+        c.exec_driver_sql(
+            "CREATE TABLE klines_1m (open_time TEXT PRIMARY KEY, open REAL, high REAL, low REAL, close REAL, volume REAL)"
+        )
+        # 前 26 小时用 'T'，之后混用 'T' 与带 +00:00 格式
+        krows = []
+        for i, t in enumerate(base):
+            if i % 3 == 0:
+                s = t.strftime('%Y-%m-%dT%H:%M:%S')
+            elif i % 3 == 1:
+                s = t.strftime('%Y-%m-%d %H:%M:%S')
+            else:
+                s = t.strftime('%Y-%m-%dT%H:%M:%S+00:00')
+            krows.append((s, 1.0, 1.0, 1.0, 1.0, 1.0))
+        c.exec_driver_sql("INSERT INTO klines_1m VALUES (?,?,?,?,?,?)", krows)
+        # 指标表写入到倒数第 5 分钟（空格格式）
+        for t in base[:-5]:
+            c.exec_driver_sql("INSERT INTO klines_1m_macd_smooth_ma (open_time) VALUES (?)", (t.strftime('%Y-%m-%d %H:%M:%S'),))
+
+    # 第一轮：应只缺尾部 5 分钟（绝不能混入当天更早的 'T' 格式行）
+    m1 = mod.get_missing_times(e)
+    assert len(m1) == 5, f"期望只缺尾部5分钟，实际 {len(m1)} 条: {m1[:3]}...{m1[-3:]}"
+    assert m1[-1] == base[-1].strftime('%Y-%m-%d %H:%M:%S')
+
+    # 补齐后：下一轮必须为 0（不会陷入反复补同一批）
+    with e.begin() as c:
+        for s in m1:
+            c.exec_driver_sql("INSERT INTO klines_1m_macd_smooth_ma (open_time) VALUES (?)", (s,))
+    assert mod.get_missing_times(e) == []
+    assert mod.get_missing_times(e) == []
+
+    # 最近6小时窗口内删 2 行制造真实缺口（MAX 仍一致）→ 精确只报这 2 行
+    deleted = [base[-100].strftime('%Y-%m-%d %H:%M:%S'), base[-300].strftime('%Y-%m-%d %H:%M:%S')]
+    with e.begin() as c:
+        for s in deleted:
+            c.exec_driver_sql("DELETE FROM klines_1m_macd_smooth_ma WHERE open_time = ?", (s,))
+    assert sorted(mod.get_missing_times(e)) == sorted(deleted)

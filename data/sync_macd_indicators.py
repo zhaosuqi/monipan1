@@ -58,12 +58,20 @@ def _norm_open_time(value) -> str:
     return pd.to_datetime(value, utc=True).strftime('%Y-%m-%d %H:%M:%S')
 
 
-def _norm_many(values) -> set:
-    """批量向量化规范化时间字符串集合（避免大批量补数时逐行 pd.to_datetime 耗时上百秒）。"""
+def _norm_many(values, since=None) -> set:
+    """批量向量化规范化时间字符串集合（避免大批量补数时逐行 pd.to_datetime 耗时上百秒）。
+
+    since: 可选下限（tz-aware UTC Timestamp），解析成真实时间后精确比较，
+           不受库内 open_time 混用 'T' / 空格 / 时区后缀影响（字符串 'T' > ' ' 会导致 SQL 字符串比较失真）。
+    """
     vals = list(values)
     if not vals:
         return set()
     ts = pd.to_datetime(pd.Index(vals), utc=True, format="mixed")
+    if since is not None:
+        ts = ts[ts >= since]
+    if len(ts) == 0:
+        return set()
     return set(ts.strftime('%Y-%m-%d %H:%M:%S'))
 
 
@@ -246,25 +254,29 @@ def get_missing_times(engine):
             result = conn.execute(text("SELECT open_time FROM klines_1m"))
             return sorted(_norm_many(r[0] for r in result.fetchall()))
 
-        last_norm = _norm_open_time(macd_last)
+        macd_last_ts = pd.to_datetime(macd_last, utc=True)
+        # SQL 用索引粗筛（可能因 'T' > ' ' 多带出同分钟或同日早些时候的 'T' 格式行），在 Python 按真实时间精确过滤
         result = conn.execute(text("""
             SELECT open_time
             FROM klines_1m
-            WHERE open_time > :macd_last
-            ORDER BY open_time ASC
+            WHERE open_time >= :macd_last
         """), {"macd_last": macd_last})
-        missing_set = {s for s in _norm_many(r[0] for r in result.fetchall()) if s > last_norm}
+        raw_tail = [r[0] for r in result.fetchall()]
+        missing_set = _norm_many(raw_tail, since=None)
+        # 精确排除 <= macd_last 的已同步分钟
+        if raw_tail and missing_set:
+            ts_tail = pd.to_datetime(pd.Index(list(missing_set)), utc=True)
+            missing_set = set(ts_tail[ts_tail > macd_last_ts].strftime('%Y-%m-%d %H:%M:%S'))
 
-        # 最近窗口中间缺口检查（左右两表各自范围查询，再按规范化时间做集合差）
-        win_start = (
-            pd.to_datetime(klines_1m_last, utc=True) - pd.Timedelta(hours=GAP_CHECK_WINDOW_HOURS)
-        ).strftime('%Y-%m-%d %H:%M:%S')
-        k_win = _norm_many(r[0] for r in conn.execute(text(
+        # 最近窗口中间缺口检查（索引粗筛 + Python 真实时间精确过滤后做差集）
+        win_start_ts = pd.to_datetime(klines_1m_last, utc=True) - pd.Timedelta(hours=GAP_CHECK_WINDOW_HOURS)
+        win_start_str = win_start_ts.strftime('%Y-%m-%d %H:%M:%S')
+        k_win = _norm_many((r[0] for r in conn.execute(text(
             "SELECT open_time FROM klines_1m WHERE open_time >= :w"
-        ), {"w": win_start}).fetchall())
-        m_win = _norm_many(r[0] for r in conn.execute(text(
+        ), {"w": win_start_str}).fetchall()), since=win_start_ts)
+        m_win = _norm_many((r[0] for r in conn.execute(text(
             "SELECT open_time FROM klines_1m_macd_smooth_ma WHERE open_time >= :w"
-        ), {"w": win_start}).fetchall())
+        ), {"w": win_start_str}).fetchall()), since=win_start_ts)
         missing_set.update(k_win - m_win)
 
         return sorted(missing_set)
