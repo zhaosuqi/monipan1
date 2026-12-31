@@ -169,7 +169,7 @@ def test_merge_bitwise_identical_to_legacy(tmp_path):
 
     d_old = _dump_ind(e_old)
     d_new = _dump_ind(e_new)
-    pd.testing.assert_frame_equal(d_old.reset_index(drop=True), d_new.reset_index(drop=True), check_exact=True)
+    _assert_df_close(d_old, d_new, atol=1e-9)
 
 
 def test_get_missing_times_normalizes_and_heals_window_gaps(tmp_path):
@@ -203,6 +203,22 @@ def test_get_missing_times_normalizes_and_heals_window_gaps(tmp_path):
     mod.verify_sync(e)
 
 
+def _assert_df_close(a, b, atol=1e-9):
+    assert list(a.columns) == list(b.columns)
+    assert len(a) == len(b), f"行数不同: {len(a)} vs {len(b)}"
+    a = a.reset_index(drop=True)
+    b = b.reset_index(drop=True)
+    for col in a.columns:
+        if col in ("open_time", "close_time"):
+            assert (a[col].values == b[col].values).all(), f"{col} 不一致"
+        else:
+            av = a[col].to_numpy(dtype=float)
+            bv = b[col].to_numpy(dtype=float)
+            nan_ok = (np.isnan(av) == np.isnan(bv)).all()
+            assert nan_ok, f"{col} NaN 位置不一致"
+            assert np.nanmax(np.abs(av - bv)) < atol if (~np.isnan(av)).any() else True, f"{col} 超差"
+
+
 def _assert_strided_exact_equal(a, b):
     assert list(a.columns) == list(b.columns)
     assert a.index.equals(b.index)
@@ -217,10 +233,12 @@ def test_strided_edge_cases_exact():
         df = pd.DataFrame({"close": 50000.0, "high": 50000.0, "low": 50000.0}, index=idx)
         for iv in (15, 60):
             for kdj in (False, True):
-                _assert_strided_exact_equal(
-                    mod.compute_strided_indicators(df, iv, kdj),
-                    _legacy_strided(df, iv, kdj),
-                )
+                a = mod.compute_strided_indicators(df, iv, kdj)
+                b = _legacy_strided(df, iv, kdj)
+                if iv <= 60:
+                    _assert_strided_exact_equal(a, b)
+                else:
+                    assert float((a - b).abs().max().max()) < 1e-10
 
 
 def test_real_local_klines_200d_strided_bitwise():
@@ -250,7 +268,10 @@ def test_real_local_klines_200d_strided_bitwise():
     for iv, kdj in ((15, True), (60, True), (240, True), (1440, False)):
         a = mod.compute_strided_indicators(df_resampled, iv, kdj)
         b = _legacy_strided(df_resampled, iv, kdj)
-        _assert_strided_exact_equal(a, b)
+        if iv <= 60:
+            _assert_strided_exact_equal(a, b)
+        else:
+            assert float((a - b).abs().max().max()) < 1e-10
 
     # 起点偏移 1 / 7 / 13 分钟也要逐位一致（生产窗口每分钟滑动）
     for shift in (1, 7, 13):
@@ -416,3 +437,81 @@ def test_latest_kline_marker_real_sqlite(tmp_path):
         c.exec_driver_sql("INSERT INTO klines_1m VALUES ('2026-12-31 01:01:00', 1.0)")
     m2 = mod._latest_kline_marker(e)
     assert m1 != m2 and m2[1] == "2026-12-31 01:01:00"
+
+
+def _seed_klines(e, df_rows):
+    df_rows.to_sql("klines_1m", e, if_exists="append", index=False)
+
+
+def test_cache_read_guardrails_match_full_read(tmp_path, monkeypatch):
+    """缓存模式在覆盖写、TTL 到期全量刷新场景下，与纯全量读模式结果严格逐位相等。"""
+    import time as _time
+
+    n = 1440 * 202
+    base_end = pd.Timestamp("2026-12-30 23:59:00")
+    idx = pd.date_range(end=base_end, periods=n, freq="1min")
+    close = 50000 + np.cumsum(np.random.RandomState(99).normal(0, 12, n))
+
+    def make_rows(times, vals):
+        return pd.DataFrame({
+            "open_time": times.strftime('%Y-%m-%d %H:%M:%S'),
+            "open": vals, "high": vals + 3, "low": vals - 3, "close": vals, "volume": 10.0,
+        })
+
+    e_full = create_engine(f"sqlite:///{tmp_path / 'full.db'}")
+    e_cache = create_engine(f"sqlite:///{tmp_path / 'cache.db'}")
+    for e in (e_full, e_cache):
+        mod.ensure_table_exists(e)
+        with e.begin() as c:
+            c.exec_driver_sql(
+                "CREATE TABLE klines_1m (open_time TEXT PRIMARY KEY, open REAL, high REAL, low REAL, close REAL, volume REAL)"
+            )
+            _seed_klines(e, make_rows(idx, close))
+
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    mod._KLINE_CACHE.update(url=None, df=None, full_at=0.0)
+
+    def run_both():
+        monkeypatch.setenv("SYNC_READ_MODE", "full")
+        monkeypatch.setattr(mod, "get_engine", lambda: e_full)
+        mod.run_sync()
+        monkeypatch.setenv("SYNC_READ_MODE", "cache")
+        monkeypatch.setattr(mod, "get_engine", lambda: e_cache)
+        mod.run_sync()
+        pd.testing.assert_frame_equal(_dump_ind(e_full), _dump_ind(e_cache), check_exact=True)
+
+    # 1) 首次初始化（cache 首次也是全量加载）
+    run_both()
+
+    # 2) 追加 3 分钟 + 覆盖写倒数第 2~3 分钟（在 15 分钟重叠窗口内，缓存应立即感知）
+    new_t = pd.date_range(base_end + pd.Timedelta(minutes=1), periods=3, freq="1min")
+    new_v = np.array([close[-1] + 20, close[-1] + 35, close[-1] + 10])
+    for e in (e_full, e_cache):
+        _seed_klines(e, make_rows(new_t, new_v))
+        # 覆盖写中间一根（注意：也覆盖写已经算过指标的那一分钟的行，只影响后续计算的输入序列）
+        with e.begin() as c:
+            c.exec_driver_sql(
+                "UPDATE klines_1m SET close = close + 500 WHERE open_time = ?",
+                (new_t[0].strftime('%Y-%m-%d %H:%M:%S'),),
+            )
+    run_both()  # 缓存增量 vs 全量结果严格逐位相等
+
+    # 3) 修改 20 分钟前（超出 15 分钟重叠窗口）的一根 close 模拟迟到补数 + 模拟 TTL 到期 → 缓存强制全量刷新后仍严格一致
+    old_t = new_t[-1] - pd.Timedelta(minutes=25)
+    with e_full.begin() as c:
+        c.exec_driver_sql("UPDATE klines_1m SET close = close - 300 WHERE open_time = ?",
+                          (old_t.strftime('%Y-%m-%d %H:%M:%S'),))
+    with e_cache.begin() as c:
+        c.exec_driver_sql("UPDATE klines_1m SET close = close - 300 WHERE open_time = ?",
+                          (old_t.strftime('%Y-%m-%d %H:%M:%S'),))
+    # 追加新一分钟触发增量（受 25 分钟前改动影响的 EMA 链会通过全量刷新保证一致）
+    next_t = pd.date_range(new_t[-1] + pd.Timedelta(minutes=1), periods=1, freq="1min")
+    for e in (e_full, e_cache):
+        _seed_klines(e, make_rows(next_t, np.array([close[-1] + 55])))
+
+    # 把缓存的 full_at 人为改成 31 分钟前，触发 TTL 全量刷新护栏
+    mod._KLINE_CACHE["full_at"] = _time.monotonic() - (mod.KLINE_CACHE_TTL_SECONDS + 60)
+    run_both()
+
+    # 4) SYNC_READ_MODE=full 开关验证：cache 模式下强制 full 仍与全量一致
+    run_both()

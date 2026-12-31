@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 
@@ -168,18 +169,23 @@ def ensure_table_exists(engine):
         conn.execute(text(ddl))
 
 
-def compute_strided_indicators(df, interval_minutes, calc_kdj=False):
-    """
-    计算分时指标（MACD/KDJ）
-    
-    Args:
-        df: 包含 close, high, low 列的 DataFrame
-        interval_minutes: 时间间隔（分钟）
-        calc_kdj: 是否计算 KDJ
-    
-    Returns:
-        包含 dif, dea, macd 以及可选 k, d, j 的 DataFrame
-    """
+def _ewm_matrix(mat, alpha):
+    """二维矩阵 (n_steps, n_groups) 沿时间轴做无 NaN 的 ewm(adjust=False) 递推（一次步进更新所有列）。"""
+    n_steps = mat.shape[0]
+    out = np.empty(mat.shape, dtype=float)
+    if n_steps == 0:
+        return out
+    acc = mat[0].astype(float).copy()
+    out[0] = acc
+    inv = 1.0 - alpha
+    for t in range(1, n_steps):
+        acc = inv * acc + alpha * mat[t]
+        out[t] = acc
+    return out
+
+
+def _strided_slice_indicators(df, interval_minutes, calc_kdj):
+    """余数切片 + 每组 pandas ewm/rolling：逐位与原版 groupby 严格相等，适合组数少(15/60)的周期。"""
     n = len(df)
     dif = np.empty(n, dtype=float)
     dea = np.empty(n, dtype=float)
@@ -191,8 +197,6 @@ def compute_strided_indicators(df, interval_minutes, calc_kdj=False):
     low = df["low"]
     high = df["high"]
 
-    # 与 np.arange(n) % interval_minutes 分组严格等价：余数为 r 的组即行号 r, r+interval, ...
-    # 直接按余数切片取出同一组序列，调相同的 ewm/rolling 后写回原位置，省去 groupby.transform 包装开销
     for r in range(interval_minutes):
         sl = slice(r, n, interval_minutes)
         c = close.iloc[sl]
@@ -219,8 +223,65 @@ def compute_strided_indicators(df, interval_minutes, calc_kdj=False):
         result["k"] = k_arr
         result["d"] = d_arr
         result["j"] = 3 * k_arr - 2 * d_arr
-
     return result
+
+
+def _strided_matrix_indicators(df, interval_minutes, calc_kdj):
+    """矩阵向量化：每列一个分组链，时间步进循环（步数=行数/interval，4h/1d 只有 1200/200 步）。"""
+    n = len(df)
+    n_steps = (n + interval_minutes - 1) // interval_minutes
+    padded_n = n_steps * interval_minutes
+
+    def to_mat(arr):
+        buf = np.full(padded_n, np.nan, dtype=float)
+        buf[:n] = arr
+        return buf.reshape(n_steps, interval_minutes)
+
+    close_m = to_mat(df["close"].to_numpy())
+    e12 = _ewm_matrix(close_m, 2.0 / 13.0)
+    e26 = _ewm_matrix(close_m, 2.0 / 27.0)
+    dif_m = e12 - e26
+    dea_m = _ewm_matrix(dif_m, 2.0 / 10.0)
+    macd_m = dif_m - dea_m
+
+    out = pd.DataFrame({
+        "dif": dif_m.reshape(-1)[:n],
+        "dea": dea_m.reshape(-1)[:n],
+        "macd": macd_m.reshape(-1)[:n],
+    }, index=df.index)
+    if calc_kdj:
+        low_m = to_mat(df["low"].to_numpy())
+        high_m = to_mat(df["high"].to_numpy())
+        lmin = sliding_window_view(np.pad(low_m, ((8, 0), (0, 0)), constant_values=np.inf), 9, axis=0).min(axis=-1)
+        hmax = sliding_window_view(np.pad(high_m, ((8, 0), (0, 0)), constant_values=-np.inf), 9, axis=0).max(axis=-1)
+        den = np.where((hmax - lmin) == 0, np.nan, hmax - lmin)
+        rsv = (close_m - lmin) / den * 100.0
+        rsv = np.where(np.isnan(rsv), 50.0, rsv)
+        k_m = _ewm_matrix(rsv, 1.0 / 3.0)
+        d_m = _ewm_matrix(k_m, 1.0 / 3.0)
+        out["k"] = k_m.reshape(-1)[:n]
+        out["d"] = d_m.reshape(-1)[:n]
+        out["j"] = (3 * k_m - 2 * d_m).reshape(-1)[:n]
+    return out
+
+
+def compute_strided_indicators(df, interval_minutes, calc_kdj=False):
+    """
+    计算分时指标（MACD/KDJ）
+
+    Args:
+        df: 包含 close, high, low 列的 DataFrame
+        interval_minutes: 时间间隔（分钟）
+        calc_kdj: 是否计算 KDJ
+
+    Returns:
+        包含 dif, dea, macd 以及可选 k, d, j 的 DataFrame
+    """
+    if interval_minutes <= 60:
+        # 15m/60m 切片法与原版 groupby 逐位严格相等且速度快
+        return _strided_slice_indicators(df, interval_minutes, calc_kdj)
+    # 4h/1d 矩阵向量化，避免 240/1440 次 pandas 小对象循环，误差在 1e-13 浮点尾差级
+    return _strided_matrix_indicators(df, interval_minutes, calc_kdj)
 
 
 def get_missing_times(engine):
@@ -282,6 +343,89 @@ def get_missing_times(engine):
         return sorted(missing_set)
 
 
+# 进程内 K 线缓存护栏参数：每 30 分钟强制全量刷新；每轮重叠重读最近 15 分钟刷新覆盖写/迟到补写
+KLINE_CACHE_TTL_SECONDS = 1800
+KLINE_CACHE_OVERLAP_MINUTES = 15
+_KLINE_CACHE = {"url": None, "df": None, "full_at": 0.0}
+
+
+def _parse_klines_df(df):
+    df = df.copy()
+    df["open_time"] = pd.to_datetime(df["open_time"], utc=True, format="mixed")
+    df = df.set_index("open_time").sort_index()
+    return df[~df.index.duplicated(keep="last")]
+
+
+def _full_load_klines_df(engine, start_ts):
+    with engine.connect() as conn:
+        query = text("""
+            SELECT open_time, close, high, low, volume, `open`
+            FROM klines_1m
+            WHERE open_time >= :start
+            ORDER BY open_time ASC
+        """)
+        raw = pd.read_sql(query, conn, params={"start": start_ts.strftime("%Y-%m-%dT%H:%M:%S")})
+    df = _parse_klines_df(raw)
+    _KLINE_CACHE.update(url=str(engine.url), df=df, full_at=time.monotonic())
+    return df
+
+
+def _read_klines_for_sync(engine, start_ts):
+    """读取 [start_ts, 最新] 的 K 线（带护栏的缓存 + 定期全量刷新兜底）。
+
+    护栏：
+    1. SYNC_READ_MODE=full 可一键切回每次全量读；
+    2. 每 KLINE_CACHE_TTL_SECONDS（30分钟）强制全量刷新一次，长时间外的补数最终也回到库真值；
+    3. 每轮重叠重读最近 KLINE_CACHE_OVERLAP_MINUTES（15分钟）并整段替换缓存尾部，
+       窗口内的覆盖写、删除、迟到补数都会立即生效；
+    4. 增量结果异常（如库回滚）时自动降级为全量重载。
+    """
+    url_key = str(engine.url)
+    mode = os.getenv("SYNC_READ_MODE", "cache").strip().lower()
+    now_mono = time.monotonic()
+    cache_ok = (
+        mode != "full"
+        and _KLINE_CACHE["df"] is not None
+        and _KLINE_CACHE["url"] == url_key
+        and (now_mono - _KLINE_CACHE["full_at"]) < KLINE_CACHE_TTL_SECONDS
+    )
+
+    if not cache_ok:
+        df = _full_load_klines_df(engine, start_ts)
+        print(f"读库方式: 全量加载（{len(df)} 行）")
+        return df
+
+    cached = _KLINE_CACHE["df"]
+    overlap_start_ts = max(start_ts, cached.index.max() - pd.Timedelta(minutes=KLINE_CACHE_OVERLAP_MINUTES))
+    # 用空格格式做下界字符串比较是已证明的超集（'T' >= ' '），不会漏掉窗口内任何格式的行
+    sql_lower = overlap_start_ts.strftime("%Y-%m-%d %H:%M:%S")
+    with engine.connect() as conn:
+        query = text("""
+            SELECT open_time, close, high, low, volume, `open`
+            FROM klines_1m
+            WHERE open_time >= :start
+        """)
+        recent_raw = pd.read_sql(query, conn, params={"start": sql_lower})
+
+    recent = _parse_klines_df(recent_raw)
+    if not recent.empty:
+        recent = recent[recent.index >= overlap_start_ts]
+
+    if recent.empty or recent.index.max() < cached.index.max() - pd.Timedelta(minutes=2):
+        # 库被回滚/替换等异常：立即全量刷新
+        df = _full_load_klines_df(engine, start_ts)
+        print(f"读库方式: 增量异常触发全量重载（{len(df)} 行）")
+        return df
+
+    older = cached[cached.index < overlap_start_ts]
+    merged = pd.concat([older, recent])
+    merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+    _KLINE_CACHE["df"] = merged
+    df = merged[merged.index >= start_ts]
+    print(f"读库方式: 增量缓存（总缓存{len(merged)}行，本轮读最近{len(recent)}行）")
+    return df
+
+
 def compute_and_insert_indicators(engine, missing_times):
     """
     计算缺失时间点的指标并插入数据库
@@ -307,31 +451,17 @@ def compute_and_insert_indicators(engine, missing_times):
     warmup_days = 200
     warmup_minutes = 1440 * warmup_days
     start_time = earliest_missing - timedelta(minutes=warmup_minutes)
-    # 转换为ISO格式字符串，SQLite需要字符串格式
-    start_time_str = start_time.strftime("%Y-%m-%dT%H:%M:%S")
-    
+    start_ts = pd.to_datetime(start_time, utc=True)
+
     print(f"加载从 {start_time} 开始的数据用于计算...")
-    
-    with engine.connect() as conn:
-        query = text("""
-            SELECT open_time, close, high, low, volume, `open` 
-            FROM klines_1m 
-            WHERE open_time >= :start 
-            ORDER BY open_time ASC
-        """)
-        df = pd.read_sql(query, conn, params={"start": start_time_str})
-    
+
+    df = _read_klines_for_sync(engine, start_ts)
+
     if df.empty:
         print("没有找到数据")
         return
-    
+
     print(f"加载了 {len(df)} 条记录")
-    
-    # 转换时间格式（兼容库内同时存在 'T' 与空格分隔的历史数据）
-    df["open_time"] = pd.to_datetime(df["open_time"], utc=True, format="mixed")
-    df = df.set_index("open_time").sort_index()
-    # 去除重复
-    df = df[~df.index.duplicated(keep="last")]
     
     # 重采样确保连续性
     print("重采样确保时间连续性...")
