@@ -260,3 +260,47 @@ def test_real_local_klines_200d_strided_bitwise():
                 mod.compute_strided_indicators(sub, iv, True),
                 _legacy_strided(sub, iv, True),
             )
+
+
+def test_run_sync_end_to_end_no_error_and_heals(tmp_path, monkeypatch):
+    """直接跑生产主入口 run_sync：覆盖短轮询等落库、空跑幂等、缺口自愈三条路径。"""
+    db_file = tmp_path / "run_sync.db"
+    e = create_engine(f"sqlite:///{db_file}")
+    mod.ensure_table_exists(e)
+    with e.begin() as c:
+        c.exec_driver_sql(
+            "CREATE TABLE klines_1m (open_time TEXT PRIMARY KEY, open REAL, high REAL, low REAL, close REAL, volume REAL)"
+        )
+
+    # 用 200 天真实长度的合成数据塞进临时库（加速：直接插入压缩时间序列）
+    n = 1440 * 201
+    idx = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("min") - pd.Timedelta(minutes=3), periods=n, freq="1min")
+    close = 50000 + np.cumsum(np.random.RandomState(7).normal(0, 15, n))
+    df_in = pd.DataFrame({
+        "open_time": idx.strftime('%Y-%m-%d %H:%M:%S'), "open": close, "high": close + 5,
+        "low": close - 5, "close": close, "volume": 10.0,
+    })
+    with e.begin() as c:
+        df_in.to_sql("klines_1m", c, if_exists="append", index=False)
+
+    monkeypatch.setattr(mod, "get_engine", lambda: e)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+
+    # 1) 首次增量写入：必须正常完成并落库，不抛任何异常
+    mod.run_sync()
+    df1 = _dump_ind(e)
+    assert len(df1) >= n - 10
+
+    # 2) 无新数据时再次 run_sync：幂等，不重复插入也不报错
+    mod.run_sync()
+    assert len(_dump_ind(e)) == len(df1)
+
+    # 3) 模拟近期窗口中间漏了指标（人为删除一行指标，MAX 仍一致）→ run_sync 必须补回
+    victim = df1.iloc[-50]["open_time"]
+    with e.begin() as c:
+        c.exec_driver_sql("DELETE FROM klines_1m_macd_smooth_ma WHERE open_time = ?", (victim,))
+    assert len(_dump_ind(e)) == len(df1) - 1
+    mod.run_sync()
+    df3 = _dump_ind(e)
+    assert len(df3) == len(df1), "run_sync 应自动补回窗口内缺失行"
+    assert victim in set(df3["open_time"])

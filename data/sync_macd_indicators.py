@@ -58,6 +58,15 @@ def _norm_open_time(value) -> str:
     return pd.to_datetime(value, utc=True).strftime('%Y-%m-%d %H:%M:%S')
 
 
+def _norm_many(values) -> set:
+    """批量向量化规范化时间字符串集合（避免大批量补数时逐行 pd.to_datetime 耗时上百秒）。"""
+    vals = list(values)
+    if not vals:
+        return set()
+    ts = pd.to_datetime(pd.Index(vals), utc=True, format="mixed")
+    return set(ts.strftime('%Y-%m-%d %H:%M:%S'))
+
+
 def get_engine():
     """获取数据库引擎"""
     db_uri = (config.DB_PATH or '').strip()
@@ -235,7 +244,7 @@ def get_missing_times(engine):
             # MACD 表为空，需要计算所有数据
             print("MACD表为空，将计算所有数据...")
             result = conn.execute(text("SELECT open_time FROM klines_1m"))
-            return sorted({_norm_open_time(r[0]) for r in result.fetchall()})
+            return sorted(_norm_many(r[0] for r in result.fetchall()))
 
         last_norm = _norm_open_time(macd_last)
         result = conn.execute(text("""
@@ -244,27 +253,18 @@ def get_missing_times(engine):
             WHERE open_time > :macd_last
             ORDER BY open_time ASC
         """), {"macd_last": macd_last})
-        missing_set = {
-            s for s in (_norm_open_time(r[0]) for r in result.fetchall())
-            if s > last_norm
-        }
+        missing_set = {s for s in _norm_many(r[0] for r in result.fetchall()) if s > last_norm}
 
         # 最近窗口中间缺口检查（左右两表各自范围查询，再按规范化时间做集合差）
         win_start = (
             pd.to_datetime(klines_1m_last, utc=True) - pd.Timedelta(hours=GAP_CHECK_WINDOW_HOURS)
         ).strftime('%Y-%m-%d %H:%M:%S')
-        k_win = {
-            _norm_open_time(r[0])
-            for r in conn.execute(text(
-                "SELECT open_time FROM klines_1m WHERE open_time >= :w"
-            ), {"w": win_start}).fetchall()
-        }
-        m_win = {
-            _norm_open_time(r[0])
-            for r in conn.execute(text(
-                "SELECT open_time FROM klines_1m_macd_smooth_ma WHERE open_time >= :w"
-            ), {"w": win_start}).fetchall()
-        }
+        k_win = _norm_many(r[0] for r in conn.execute(text(
+            "SELECT open_time FROM klines_1m WHERE open_time >= :w"
+        ), {"w": win_start}).fetchall())
+        m_win = _norm_many(r[0] for r in conn.execute(text(
+            "SELECT open_time FROM klines_1m_macd_smooth_ma WHERE open_time >= :w"
+        ), {"w": win_start}).fetchall())
         missing_set.update(k_win - m_win)
 
         return sorted(missing_set)
@@ -344,8 +344,9 @@ def compute_and_insert_indicators(engine, missing_times):
     # 合并结果：列指标仍按全量连续网格计算，只对缺失行按时间标签取值合并，
     # 避免每次都对约 28.8 万行做多次整表 .loc 拷贝（数值与原全量合并完全一致）
     print("合并指标结果...")
-    missing_times_set = {pd.to_datetime(t, utc=True) for t in missing_times}
-    target_index = original_index[original_index.isin(missing_times_set)]
+    # 向量化批量解析（避免大批量补数时逐个 pd.to_datetime 造成数十秒 CPU 开销）
+    ts_values = pd.to_datetime(pd.Index(list(missing_times)), utc=True, format="mixed").unique()
+    target_index = original_index[original_index.isin(ts_values)]
 
     export_df = df_resampled.loc[target_index].copy()
 
@@ -542,7 +543,7 @@ def run_sync():
     ensure_table_exists(engine)
 
     # 刚收盘 K 线若尚未落库，短轮询等待（上限约 0.8s），减少触发空转掉到下一触发秒
-    target_open = pd.Timestamp(now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1), tz="UTC")
+    target_open = pd.Timestamp(now_utc).replace(second=0, microsecond=0) - pd.Timedelta(minutes=1)
     for attempt in range(4):
         try:
             with engine.connect() as conn:
