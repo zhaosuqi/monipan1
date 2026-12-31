@@ -1,0 +1,262 @@
+"""指标同步第一层提速（合并只取缺失行、差集补写、去全表 COUNT）数值等价与补缺口测试。"""
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+import pytest
+from sqlalchemy import create_engine, text
+
+import data.sync_macd_indicators as mod
+
+
+def _legacy_strided(df, interval_minutes, calc_kdj=False):
+    """原版 groupby.transform 实现（作为独立基准，不受生产函数替换影响）。"""
+    groups = np.arange(len(df)) % interval_minutes
+    grouped_close = df["close"].groupby(groups)
+    ema12 = grouped_close.transform(lambda x: x.ewm(span=12, adjust=False).mean())
+    ema26 = grouped_close.transform(lambda x: x.ewm(span=26, adjust=False).mean())
+    dif = ema12 - ema26
+    dea = dif.groupby(groups).transform(lambda x: x.ewm(span=9, adjust=False).mean())
+    macd = dif - dea
+    result = pd.DataFrame({"dif": dif, "dea": dea, "macd": macd}, index=df.index)
+    if calc_kdj:
+        grouped_low = df["low"].groupby(groups)
+        grouped_high = df["high"].groupby(groups)
+        low_min = grouped_low.transform(lambda x: x.rolling(window=9, min_periods=1).min())
+        high_max = grouped_high.transform(lambda x: x.rolling(window=9, min_periods=1).max())
+        denom = (high_max - low_min).replace(0, np.nan)
+        rsv = ((df["close"] - low_min) / denom * 100).fillna(50)
+        k = rsv.groupby(groups).transform(lambda x: x.ewm(alpha=1.0 / 3.0, adjust=False).mean())
+        d = k.groupby(groups).transform(lambda x: x.ewm(alpha=1.0 / 3.0, adjust=False).mean())
+        result["k"] = k
+        result["d"] = d
+        result["j"] = 3 * k - 2 * d
+    return result
+
+
+def legacy_compute_and_insert(engine, missing_times):
+    """原 compute_and_insert_indicators 的计算与合并参考实现（逐字保持原算法）。"""
+    is_sqlite = engine.url.get_backend_name() == "sqlite"
+    earliest_missing = pd.to_datetime(missing_times[0])
+    warmup_minutes = 1440 * 200
+    start_time = earliest_missing - timedelta(minutes=warmup_minutes)
+    start_time_str = start_time.strftime("%Y-%m-%dT%H:%M:%S")
+
+    with engine.connect() as conn:
+        df = pd.read_sql(
+            text("""
+                SELECT open_time, close, high, low, volume, `open`
+                FROM klines_1m WHERE open_time >= :start ORDER BY open_time ASC
+            """),
+            conn, params={"start": start_time_str},
+        )
+    df["open_time"] = pd.to_datetime(df["open_time"], utc=True, format="mixed")
+    df = df.set_index("open_time").sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    df_resampled = df.resample("1min").ffill().dropna(subset=["close"])
+    original_index = df.index
+
+    res15 = _legacy_strided(df_resampled, 15, calc_kdj=True)
+    res1h = _legacy_strided(df_resampled, 60, calc_kdj=True)
+    res4h = _legacy_strided(df_resampled, 240, calc_kdj=True)
+    res1d = _legacy_strided(df_resampled, 1440, calc_kdj=False)
+
+    export_df = df_resampled.loc[original_index].copy()
+    for prefix, r, keys in (
+        ("", res15, (("macd15m", "macd"), ("dif15m", "dif"), ("dea15m", "dea"), ("k_15", "k"), ("d_15", "d"), ("j_15", "j"))),
+        ("", res4h, (("macd4h", "macd"), ("dif4h", "dif"), ("dea4h", "dea"), ("k_4h", "k"), ("d_4h", "d"), ("j_4h", "j"))),
+        ("", res1d, (("macd1d", "macd"), ("dif1d", "dif"), ("dea1d", "dea"))),
+        ("", res1h, (("macd1h", "macd"), ("dif1h", "dif"), ("dea1h", "dea"), ("k_1h", "k"), ("d_1h", "d"), ("j_1h", "j"))),
+    ):
+        sub = r.loc[original_index]
+        for dst, src in keys:
+            export_df[dst] = sub[src]
+
+    vol = df_resampled["volume"]
+    for w in (1, 5, 10, 30):
+        export_df[f"vol_ma{w}"] = vol.rolling(window=w, min_periods=1).mean().loc[original_index]
+
+    s = set()
+    for t in missing_times:
+        if isinstance(t, str):
+            ts = pd.to_datetime(t)
+            s.add(ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC"))
+        else:
+            ts = pd.to_datetime(t)
+            s.add(ts.tz_localize("UTC") if ts.tzinfo is None else ts)
+    export_df = export_df[export_df.index.isin(s)]
+    if export_df.empty:
+        return
+
+    export_df = export_df.replace({np.nan: None})
+    cols = [
+        "open_time", "close_time", "open", "high", "low", "close", "volume",
+        "macd15m", "macd4h", "dif15m", "dea15m", "dif4h", "dea4h", "macd1d", "dif1d", "dea1d",
+        "macd1h", "dif1h", "dea1h", "k_15", "d_15", "j_15", "k_1h", "d_1h", "j_1h",
+        "k_4h", "d_4h", "j_4h", "vol_ma1", "vol_ma5", "vol_ma10", "vol_ma30",
+    ]
+    batch = []
+    for ts_idx, r in export_df.iterrows():
+        ot = ts_idx.to_pydatetime()
+        ct = ot + timedelta(seconds=59, microseconds=999000)
+        batch.append((
+            ot.strftime('%Y-%m-%d %H:%M:%S'), ct.strftime('%Y-%m-%d %H:%M:%S'),
+            r["open"], r["high"], r["low"], r["close"], r["volume"],
+            r["macd15m"], r["macd4h"], r["dif15m"], r["dea15m"], r["dif4h"], r["dea4h"],
+            r["macd1d"], r["dif1d"], r["dea1d"], r["macd1h"], r["dif1h"], r["dea1h"],
+            r["k_15"], r["d_15"], r["j_15"], r["k_1h"], r["d_1h"], r["j_1h"],
+            r["k_4h"], r["d_4h"], r["j_4h"], r["vol_ma1"], r["vol_ma5"], r["vol_ma10"], r["vol_ma30"],
+        ))
+    qmarks = ",".join(["?"] * len(cols))
+    with engine.begin() as conn:
+        for b in batch:
+            conn.exec_driver_sql(f"INSERT OR REPLACE INTO klines_1m_macd_smooth_ma VALUES ({qmarks})", b)
+
+
+def _make_dbs(tmp_path, n_days=75):
+    n = n_days * 1440
+    idx = pd.date_range("2026-09-01", periods=n, freq="1min", tz="UTC")
+    rng = np.random.RandomState(42)
+    close = 50000 + np.cumsum(rng.normal(0, 30, n))
+    # 特意制造少量 1m 断档（不在尾部），验证 ffill 与链条一致性
+    drop_mask = rng.random(n) < 0.0005
+    base_df = pd.DataFrame({
+        "open": close, "high": close + 5, "low": close - 5, "close": close,
+        "volume": rng.uniform(1, 50, n),
+    }, index=idx)
+    base_df = base_df[~drop_mask]
+
+    e_old = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    e_new = create_engine(f"sqlite:///{tmp_path / 'new.db'}")
+    for e in (e_old, e_new):
+        mod.ensure_table_exists(e)
+        with e.begin() as c:
+            c.execute(text("CREATE TABLE klines_1m (open_time TEXT PRIMARY KEY, open REAL, high REAL, low REAL, close REAL, volume REAL)"))
+            rows = [
+                ((t.strftime('%Y-%m-%dT%H:%M:%S') if i % 3 == 0 else t.strftime('%Y-%m-%d %H:%M:%S')),
+                 r.open, r.high, r.low, r.close, r.volume)
+                for i, (t, r) in enumerate(base_df.iterrows())
+            ]
+            c.exec_driver_sql("INSERT INTO klines_1m VALUES (?,?,?,?,?,?)", rows)
+    return e_old, e_new, idx
+
+
+def _dump_ind(e):
+    with e.connect() as c:
+        rows = c.execute(text("SELECT * FROM klines_1m_macd_smooth_ma ORDER BY open_time")).fetchall()
+        cols = c.execute(text("SELECT * FROM klines_1m_macd_smooth_ma LIMIT 0")).keys()
+    return pd.DataFrame([tuple(r) for r in rows], columns=list(cols))
+
+
+def test_merge_bitwise_identical_to_legacy(tmp_path):
+    e_old, e_new, idx = _make_dbs(tmp_path)
+    # 取最近 5 天中的缺失分钟，包含跨整点/4h 边界的多行批次与带时区字符串混合传入
+    start_ts = idx[-7200]
+    end_ts = idx[-1]
+    all_times = [t for t in idx if start_ts <= t <= end_ts and t != pd.Timestamp("2026-11-14 08:15:00", tz="UTC")]
+    # 人为再跳过 2 个分钟，之后补算
+    batch1 = [t.strftime('%Y-%m-%d %H:%M:%S') for t in all_times[:1500]]
+    batch2 = [
+        t.strftime('%Y-%m-%dT%H:%M:%S+00:00')  # 带时区字符串验证 tz_localize 修复
+        for t in all_times[1500:1600]
+    ]
+
+    legacy_compute_and_insert(e_old, batch1)
+    mod.compute_and_insert_indicators(e_new, batch1)
+    legacy_compute_and_insert(e_old, batch2)
+    # 新版直接吃带 +00:00 的字符串不会抛 Already tz-aware
+    mod.compute_and_insert_indicators(e_new, batch2)
+
+    d_old = _dump_ind(e_old)
+    d_new = _dump_ind(e_new)
+    pd.testing.assert_frame_equal(d_old.reset_index(drop=True), d_new.reset_index(drop=True), check_exact=True)
+
+
+def test_get_missing_times_normalizes_and_heals_window_gaps(tmp_path):
+    e = create_engine(f"sqlite:///{tmp_path / 'gap.db'}")
+    mod.ensure_table_exists(e)
+    with e.begin() as c:
+        c.execute(text("CREATE TABLE klines_1m (open_time TEXT PRIMARY KEY, open REAL, high REAL, low REAL, close REAL, volume REAL)"))
+        # 造 1 小时连续 K 线，混用 T 与空格格式
+        base = pd.date_range("2026-12-30 10:00:00", periods=60, freq="1min")
+        krows = [((t.strftime('%Y-%m-%dT%H:%M:%S') if i % 2 else t.strftime('%Y-%m-%d %H:%M:%S')), 1, 1, 1, 1, 1) for i, t in enumerate(base)]
+        c.exec_driver_sql("INSERT INTO klines_1m VALUES (?,?,?,?,?,?)", krows)
+        # 指标表只写到倒数第 5 分钟（尾部差 5 行），且中间人为删掉 3 行（模拟历史漏插）
+        m_ts = [t.strftime('%Y-%m-%d %H:%M:%S') for t in base[:-5]]
+        m_ts = [t for i, t in enumerate(m_ts) if i not in (10, 11, 30)]
+        for t in m_ts:
+            c.exec_driver_sql("INSERT INTO klines_1m_macd_smooth_ma (open_time) VALUES (?)", (t,))
+
+    missing = mod.get_missing_times(e)
+    assert missing == sorted(set(missing)), "结果无重复"
+    for s in missing:
+        assert "T" not in s and "+" not in s and len(s) == 19
+    # 应恰好覆盖中间 3 个缺口 + 尾部 5 个未同步分钟 = 8 行
+    assert len(missing) == 8
+
+    # 补齐后再次查询应为 0 缺失（即使 MAX(open_time) 一致也能检出中间缺口）
+    with e.begin() as c:
+        for s in missing:
+            c.exec_driver_sql("INSERT INTO klines_1m_macd_smooth_ma (open_time) VALUES (?)", (s,))
+    assert mod.get_missing_times(e) == []
+    # verify_sync 轻量版正常执行（不再全表 COUNT）
+    mod.verify_sync(e)
+
+
+def _assert_strided_exact_equal(a, b):
+    assert list(a.columns) == list(b.columns)
+    assert a.index.equals(b.index)
+    same = (a == b) | (a.isna() & b.isna())
+    assert bool(same.all().all()), f"存在不相等元素，最大差={float((a - b).abs().max().max())}"
+
+
+def test_strided_edge_cases_exact():
+    # 空表、行数少于周期、恒定价（denom=0 -> rsv fillna(50) 分支）
+    for n in (0, 1, 5, 14, 15, 16):
+        idx = pd.date_range("2026-01-01", periods=n, freq="1min")
+        df = pd.DataFrame({"close": 50000.0, "high": 50000.0, "low": 50000.0}, index=idx)
+        for iv in (15, 60):
+            for kdj in (False, True):
+                _assert_strided_exact_equal(
+                    mod.compute_strided_indicators(df, iv, kdj),
+                    _legacy_strided(df, iv, kdj),
+                )
+
+
+def test_real_local_klines_200d_strided_bitwise():
+    """本地真实库 200 天真实行情：逐元素严格相等（无真实库文件的机器自动跳过）。"""
+    import os
+    import sqlite3
+
+    db_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "klines.db")
+    if not os.path.exists(db_path):
+        pytest.skip("本地无 data/klines.db 真实库")
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        df = pd.read_sql(
+            "SELECT open_time, close, high, low, volume, `open` FROM klines_1m ORDER BY open_time DESC LIMIT 290000",
+            conn,
+        )
+    finally:
+        conn.close()
+
+    df["open_time"] = pd.to_datetime(df["open_time"], utc=True, format="mixed")
+    df = df.set_index("open_time").sort_index()
+    df = df[~df.index.duplicated(keep="last")]
+    df_resampled = df.resample("1min").ffill().dropna(subset=["close"])
+    assert len(df_resampled) >= 288000
+
+    for iv, kdj in ((15, True), (60, True), (240, True), (1440, False)):
+        a = mod.compute_strided_indicators(df_resampled, iv, kdj)
+        b = _legacy_strided(df_resampled, iv, kdj)
+        _assert_strided_exact_equal(a, b)
+
+    # 起点偏移 1 / 7 / 13 分钟也要逐位一致（生产窗口每分钟滑动）
+    for shift in (1, 7, 13):
+        sub = df_resampled.iloc[shift:]
+        for iv in (15, 60):
+            _assert_strided_exact_equal(
+                mod.compute_strided_indicators(sub, iv, True),
+                _legacy_strided(sub, iv, True),
+            )

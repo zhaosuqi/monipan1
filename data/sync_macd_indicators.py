@@ -46,8 +46,16 @@ try:
 except ImportError:
     db_compat = None
 
-# 每分钟执行的秒数
-TRIGGER_SECONDS = [1, 3, 5, 13, 20, 23]
+# 每分钟执行的秒数（保留 13/20/23 兜底触发，确保漏触发也能在本分钟内补齐）
+TRIGGER_SECONDS = [2, 4, 6, 13, 20, 23]
+
+# 每次同步额外校验最近 N 小时的中间缺行（走时间索引，成本毫秒级，替代全表 COUNT）
+GAP_CHECK_WINDOW_HOURS = 6
+
+
+def _norm_open_time(value) -> str:
+    """统一规范化为无时区 UTC 字符串 '%Y-%m-%d %H:%M:%S'，兼容带T/空格/时区的混合格式。"""
+    return pd.to_datetime(value, utc=True).strftime('%Y-%m-%d %H:%M:%S')
 
 
 def get_engine():
@@ -155,32 +163,45 @@ def compute_strided_indicators(df, interval_minutes, calc_kdj=False):
     Returns:
         包含 dif, dea, macd 以及可选 k, d, j 的 DataFrame
     """
-    groups = np.arange(len(df)) % interval_minutes
-    grouped_close = df["close"].groupby(groups)
+    n = len(df)
+    dif = np.empty(n, dtype=float)
+    dea = np.empty(n, dtype=float)
+    macd = np.empty(n, dtype=float)
+    if calc_kdj:
+        k_arr = np.empty(n, dtype=float)
+        d_arr = np.empty(n, dtype=float)
+    close = df["close"]
+    low = df["low"]
+    high = df["high"]
 
-    # MACD 计算
-    ema12 = grouped_close.transform(lambda x: x.ewm(span=12, adjust=False).mean())
-    ema26 = grouped_close.transform(lambda x: x.ewm(span=26, adjust=False).mean())
-    dif = ema12 - ema26
-    dea = dif.groupby(groups).transform(lambda x: x.ewm(span=9, adjust=False).mean())
-    macd = dif - dea
+    # 与 np.arange(n) % interval_minutes 分组严格等价：余数为 r 的组即行号 r, r+interval, ...
+    # 直接按余数切片取出同一组序列，调相同的 ewm/rolling 后写回原位置，省去 groupby.transform 包装开销
+    for r in range(interval_minutes):
+        sl = slice(r, n, interval_minutes)
+        c = close.iloc[sl]
+        e12 = c.ewm(span=12, adjust=False).mean()
+        e26 = c.ewm(span=26, adjust=False).mean()
+        d_i = (e12 - e26).to_numpy()
+        dea_i = pd.Series(d_i).ewm(span=9, adjust=False).mean().to_numpy()
+        dif[sl] = d_i
+        dea[sl] = dea_i
+        macd[sl] = d_i - dea_i
+
+        if calc_kdj:
+            lmin = low.iloc[sl].rolling(window=9, min_periods=1).min()
+            hmax = high.iloc[sl].rolling(window=9, min_periods=1).max()
+            denom = (hmax - lmin).replace(0, np.nan)
+            rsv = ((c - lmin) / denom * 100).fillna(50)
+            k_s = rsv.ewm(alpha=1.0 / 3.0, adjust=False).mean()
+            d_s = k_s.ewm(alpha=1.0 / 3.0, adjust=False).mean()
+            k_arr[sl] = k_s.to_numpy()
+            d_arr[sl] = d_s.to_numpy()
 
     result = pd.DataFrame({"dif": dif, "dea": dea, "macd": macd}, index=df.index)
-
-    # KDJ 计算
     if calc_kdj:
-        grouped_low = df["low"].groupby(groups)
-        grouped_high = df["high"].groupby(groups)
-        low_min = grouped_low.transform(lambda x: x.rolling(window=9, min_periods=1).min())
-        high_max = grouped_high.transform(lambda x: x.rolling(window=9, min_periods=1).max())
-        denom = (high_max - low_min).replace(0, np.nan)
-        rsv = ((df["close"] - low_min) / denom * 100).fillna(50)
-        k = rsv.groupby(groups).transform(lambda x: x.ewm(alpha=1.0 / 3.0, adjust=False).mean())
-        d = k.groupby(groups).transform(lambda x: x.ewm(alpha=1.0 / 3.0, adjust=False).mean())
-        j = 3 * k - 2 * d
-        result["k"] = k
-        result["d"] = d
-        result["j"] = j
+        result["k"] = k_arr
+        result["d"] = d_arr
+        result["j"] = 3 * k_arr - 2 * d_arr
 
     return result
 
@@ -188,53 +209,65 @@ def compute_strided_indicators(df, interval_minutes, calc_kdj=False):
 def get_missing_times(engine):
     """
     获取 klines_1m 中有但 klines_1m_macd_smooth_ma 中没有的时间点
-    
-    优化：只查询 MACD 表最后时间之后的数据，避免全表扫描
-    
+
+    - 尾部增量：open_time > macd_last（避免全表扫描）
+    - 近期窗口差集：最近 GAP_CHECK_WINDOW_HOURS 小时两表 open_time 左差集，
+      补查中间偶发缺行（替代每分钟全表 COUNT(*) 校验，成本低且真正能驱动补写）
+
     Returns:
-        list: 缺失的 open_time 列表
+        list: 规范化为 '%Y-%m-%d %H:%M:%S' 且升序去重的 open_time 字符串列表
     """
     with engine.connect() as conn:
-        # 获取 klines_1m 的最后时间
-        result = conn.execute(text(
-            "SELECT MAX(open_time) as last_time FROM klines_1m"
-        ))
-        row = result.fetchone()
+        row = conn.execute(text("SELECT MAX(open_time) FROM klines_1m")).fetchone()
         klines_1m_last = row[0] if row else None
-        
-        # 获取 klines_1m_macd_smooth_ma 的最后时间
-        result = conn.execute(text(
-            "SELECT MAX(open_time) as last_time FROM klines_1m_macd_smooth_ma"
-        ))
-        row = result.fetchone()
+
+        row = conn.execute(text("SELECT MAX(open_time) FROM klines_1m_macd_smooth_ma")).fetchone()
         macd_last = row[0] if row else None
-        
+
         print(f"klines_1m 最后时间: {klines_1m_last}")
         print(f"klines_1m_macd_smooth_ma 最后时间: {macd_last}")
-        
+
         if klines_1m_last is None:
             print("klines_1m 表为空")
             return []
-        
+
         if macd_last is None:
             # MACD 表为空，需要计算所有数据
             print("MACD表为空，将计算所有数据...")
-            result = conn.execute(text(
-                "SELECT open_time FROM klines_1m ORDER BY open_time ASC"
-            ))
-            return [row[0] for row in result.fetchall()]
-        
-        # 优化：只查询 MACD 表最后时间之后的数据
-        # 这样避免了全表 LEFT JOIN 扫描
+            result = conn.execute(text("SELECT open_time FROM klines_1m"))
+            return sorted({_norm_open_time(r[0]) for r in result.fetchall()})
+
+        last_norm = _norm_open_time(macd_last)
         result = conn.execute(text("""
-            SELECT open_time 
-            FROM klines_1m 
+            SELECT open_time
+            FROM klines_1m
             WHERE open_time > :macd_last
             ORDER BY open_time ASC
         """), {"macd_last": macd_last})
-        missing = [row[0] for row in result.fetchall()]
-        
-        return missing
+        missing_set = {
+            s for s in (_norm_open_time(r[0]) for r in result.fetchall())
+            if s > last_norm
+        }
+
+        # 最近窗口中间缺口检查（左右两表各自范围查询，再按规范化时间做集合差）
+        win_start = (
+            pd.to_datetime(klines_1m_last, utc=True) - pd.Timedelta(hours=GAP_CHECK_WINDOW_HOURS)
+        ).strftime('%Y-%m-%d %H:%M:%S')
+        k_win = {
+            _norm_open_time(r[0])
+            for r in conn.execute(text(
+                "SELECT open_time FROM klines_1m WHERE open_time >= :w"
+            ), {"w": win_start}).fetchall()
+        }
+        m_win = {
+            _norm_open_time(r[0])
+            for r in conn.execute(text(
+                "SELECT open_time FROM klines_1m_macd_smooth_ma WHERE open_time >= :w"
+            ), {"w": win_start}).fetchall()
+        }
+        missing_set.update(k_win - m_win)
+
+        return sorted(missing_set)
 
 
 def compute_and_insert_indicators(engine, missing_times):
@@ -308,63 +341,49 @@ def compute_and_insert_indicators(engine, missing_times):
     print("计算 1d 指标...")
     res1d = compute_strided_indicators(df_resampled, 1440, calc_kdj=False)
     
-    # 合并结果
+    # 合并结果：列指标仍按全量连续网格计算，只对缺失行按时间标签取值合并，
+    # 避免每次都对约 28.8 万行做多次整表 .loc 拷贝（数值与原全量合并完全一致）
     print("合并指标结果...")
-    export_df = df_resampled.loc[original_index].copy()
-    
+    missing_times_set = {pd.to_datetime(t, utc=True) for t in missing_times}
+    target_index = original_index[original_index.isin(missing_times_set)]
+
+    export_df = df_resampled.loc[target_index].copy()
+
     # 15m 指标
-    subset15 = res15.loc[original_index]
-    export_df["macd15m"] = subset15["macd"]
-    export_df["dif15m"] = subset15["dif"]
-    export_df["dea15m"] = subset15["dea"]
-    export_df["k_15"] = subset15.get("k")
-    export_df["d_15"] = subset15.get("d")
-    export_df["j_15"] = subset15.get("j")
-    
+    export_df["macd15m"] = res15["macd"].loc[target_index]
+    export_df["dif15m"] = res15["dif"].loc[target_index]
+    export_df["dea15m"] = res15["dea"].loc[target_index]
+    export_df["k_15"] = res15["k"].loc[target_index]
+    export_df["d_15"] = res15["d"].loc[target_index]
+    export_df["j_15"] = res15["j"].loc[target_index]
+
     # 4h 指标
-    subset4h = res4h.loc[original_index]
-    export_df["macd4h"] = subset4h["macd"]
-    export_df["dif4h"] = subset4h["dif"]
-    export_df["dea4h"] = subset4h["dea"]
-    export_df["k_4h"] = subset4h.get("k")
-    export_df["d_4h"] = subset4h.get("d")
-    export_df["j_4h"] = subset4h.get("j")
-    
+    export_df["macd4h"] = res4h["macd"].loc[target_index]
+    export_df["dif4h"] = res4h["dif"].loc[target_index]
+    export_df["dea4h"] = res4h["dea"].loc[target_index]
+    export_df["k_4h"] = res4h["k"].loc[target_index]
+    export_df["d_4h"] = res4h["d"].loc[target_index]
+    export_df["j_4h"] = res4h["j"].loc[target_index]
+
     # 1d 指标
-    subset1d = res1d.loc[original_index]
-    export_df["macd1d"] = subset1d["macd"]
-    export_df["dif1d"] = subset1d["dif"]
-    export_df["dea1d"] = subset1d["dea"]
-    
+    export_df["macd1d"] = res1d["macd"].loc[target_index]
+    export_df["dif1d"] = res1d["dif"].loc[target_index]
+    export_df["dea1d"] = res1d["dea"].loc[target_index]
+
     # 1h 指标
-    subset1h = res1h.loc[original_index]
-    export_df["macd1h"] = subset1h["macd"]
-    export_df["dif1h"] = subset1h["dif"]
-    export_df["dea1h"] = subset1h["dea"]
-    export_df["k_1h"] = subset1h.get("k")
-    export_df["d_1h"] = subset1h.get("d")
-    export_df["j_1h"] = subset1h.get("j")
-    
-    # 成交量均线
+    export_df["macd1h"] = res1h["macd"].loc[target_index]
+    export_df["dif1h"] = res1h["dif"].loc[target_index]
+    export_df["dea1h"] = res1h["dea"].loc[target_index]
+    export_df["k_1h"] = res1h["k"].loc[target_index]
+    export_df["d_1h"] = res1h["d"].loc[target_index]
+    export_df["j_1h"] = res1h["j"].loc[target_index]
+
+    # 成交量均线（仍按完整连续窗口 rolling 后取缺失行）
     vol = df_resampled["volume"]
-    export_df["vol_ma1"] = vol.rolling(window=1, min_periods=1).mean().loc[original_index]
-    export_df["vol_ma5"] = vol.rolling(window=5, min_periods=1).mean().loc[original_index]
-    export_df["vol_ma10"] = vol.rolling(window=10, min_periods=1).mean().loc[original_index]
-    export_df["vol_ma30"] = vol.rolling(window=30, min_periods=1).mean().loc[original_index]
-    
-    # 只保留缺失的时间点数据
-    missing_times_set = set()
-    for t in missing_times:
-        if isinstance(t, str):
-            missing_times_set.add(pd.to_datetime(t).tz_localize("UTC"))
-        else:
-            ts = pd.to_datetime(t)
-            if ts.tzinfo is None:
-                ts = ts.tz_localize("UTC")
-            missing_times_set.add(ts)
-    
-    # 过滤只保留缺失的数据
-    export_df = export_df[export_df.index.isin(missing_times_set)]
+    export_df["vol_ma1"] = vol.rolling(window=1, min_periods=1).mean().loc[target_index]
+    export_df["vol_ma5"] = vol.rolling(window=5, min_periods=1).mean().loc[target_index]
+    export_df["vol_ma10"] = vol.rolling(window=10, min_periods=1).mean().loc[target_index]
+    export_df["vol_ma30"] = vol.rolling(window=30, min_periods=1).mean().loc[target_index]
     
     if export_df.empty:
         print("过滤后没有需要插入的数据")
@@ -450,33 +469,20 @@ def compute_and_insert_indicators(engine, missing_times):
 
 
 def verify_sync(engine):
-    """验证同步结果"""
+    """验证同步结果（轻量版：只比最后时间，不再每分钟全表 COUNT(*) 扫描；
+    近期中间缺行由 get_missing_times 的窗口差集直接补写）"""
     with engine.connect() as conn:
-        # 获取两表的记录数
-        result = conn.execute(text("SELECT COUNT(*) FROM klines_1m"))
-        klines_count = result.fetchone()[0]
-        
-        result = conn.execute(text("SELECT COUNT(*) FROM klines_1m_macd_smooth_ma"))
-        macd_count = result.fetchone()[0]
-        
-        # 获取两表的最后时间
-        result = conn.execute(text("SELECT MAX(open_time) FROM klines_1m"))
-        klines_last = result.fetchone()[0]
-        
-        result = conn.execute(text("SELECT MAX(open_time) FROM klines_1m_macd_smooth_ma"))
-        macd_last = result.fetchone()[0]
-        
+        klines_last = conn.execute(text("SELECT MAX(open_time) FROM klines_1m")).fetchone()[0]
+        macd_last = conn.execute(text("SELECT MAX(open_time) FROM klines_1m_macd_smooth_ma")).fetchone()[0]
+
         print("\n=== 同步验证 ===")
-        print(f"klines_1m 记录数: {klines_count}")
-        print(f"klines_1m_macd_smooth_ma 记录数: {macd_count}")
         print(f"klines_1m 最后时间: {klines_last}")
         print(f"klines_1m_macd_smooth_ma 最后时间: {macd_last}")
-        
-        if klines_count == macd_count and klines_last == macd_last:
-            print("✅ 两表数据已完全同步")
+
+        if klines_last is not None and macd_last is not None and _norm_open_time(klines_last) == _norm_open_time(macd_last):
+            print("✅ 两表最后时间已同步")
         else:
-            diff = klines_count - macd_count
-            print(f"⚠️ 数据差异: {diff} 条记录")
+            print("⚠️ 两表最后时间不一致，下轮触发继续按差集补写")
 
 
 def check_last_time_match(engine):
@@ -534,16 +540,28 @@ def run_sync():
     
     # 确保目标表存在
     ensure_table_exists(engine)
-    
-    # 先检查最后一条数据的 open_time 是否一致
+
+    # 刚收盘 K 线若尚未落库，短轮询等待（上限约 0.8s），减少触发空转掉到下一触发秒
+    target_open = pd.Timestamp(now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1), tz="UTC")
+    for attempt in range(4):
+        try:
+            with engine.connect() as conn:
+                raw_last = conn.execute(text("SELECT MAX(open_time) FROM klines_1m")).fetchone()[0]
+            if raw_last is not None and pd.to_datetime(raw_last, utc=True) >= target_open:
+                break
+        except Exception:
+            break
+        if attempt < 3:
+            time.sleep(0.2)
+
+    # 最后时间是否一致仅作日志参考；缺失与否统一以 get_missing_times 差集为准
+    # （避免 MAX(open_time) 一致时跳过最近窗口的中间缺行补写）
     is_match, klines_last, macd_last = check_last_time_match(engine)
-    
     if is_match:
-        print(f"✓ 两表最后数据一致: {klines_last}")
-        return
-    
-    print(f"klines_1m 最后: {klines_last}")
-    print(f"macd 表最后: {macd_last}")
+        print(f"✓ 两表最后时间一致: {klines_last}（继续检查近期窗口缺口）")
+    else:
+        print(f"klines_1m 最后: {klines_last}")
+        print(f"macd 表最后: {macd_last}")
     
     # 获取缺失的时间点
     missing_times = get_missing_times(engine)

@@ -1255,13 +1255,11 @@ class SignalCalculator:
                 price_rate = price_diff / base_price if base_price > 0 else 0.0
                 price_blocked = price_rate > limit
                 logger.info(
-                    "价格判断%s组 at %s: side=%s, count=%s分钟, 窗口收盘价(最近%s根,含当前)=%s, %s, max=%.2f, min=%.2f, 基准价=%.2f, 变化率=(max-min)/基准=%.4f, 当前close=%.2f, limit=%.4f, 判定=%s",
+                    "价格判断%s组 at %s: side=%s, count=%s分钟, %s, max=%.2f, min=%.2f, 基准价=%.2f, 变化率=(max-min)/基准=%.4f, 当前close=%.2f, limit=%.4f, 判定=%s",
                     group_name,
                     row.get('close_time'),
                     side_text,
                     count,
-                    len(price_slice),
-                    [round(float(p), 2) for p in price_slice.tolist()],
                     direction,
                     max_price,
                     min_price,
@@ -1732,13 +1730,11 @@ class SignalCalculator:
                 price_rate = price_diff / base_price if base_price > 0 else 0.0
                 price_blocked = price_rate > limit
                 logger.info(
-                    "价格判断%s组 at %s: side=%s, count=%s分钟, 窗口收盘价(最近%s根,含当前)=%s, %s, max=%.2f, min=%.2f, 基准价=%.2f, 变化率=(max-min)/基准=%.4f, 当前close=%.2f, limit=%.4f, 判定=%s",
+                    "价格判断%s组 at %s: side=%s, count=%s分钟, %s, max=%.2f, min=%.2f, 基准价=%.2f, 变化率=(max-min)/基准=%.4f, 当前close=%.2f, limit=%.4f, 判定=%s",
                     group_name,
                     row.get('close_time'),
                     side_text,
                     count,
-                    len(price_slice),
-                    [round(float(p), 2) for p in price_slice.tolist()],
                     direction,
                     max_price,
                     min_price,
