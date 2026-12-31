@@ -64,7 +64,7 @@ from trade_module.trade_engine import TradeEngine
 logger = get_logger('data.db_driven_trading')
 
 # 监控间隔（秒）
-POLL_INTERVAL = 1.0
+POLL_INTERVAL = 0.2
 # 预加载数据条数
 PRELOAD_COUNT = 6000
 # 余额同步间隔（秒）
@@ -395,7 +395,7 @@ class DBDrivenTrader:
         
         return new_data
     
-    def process_new_data(self, row: Dict):
+    def process_new_data(self, row: Dict, execute: bool = True):
         """
         处理新数据，执行交易逻辑
         
@@ -444,7 +444,14 @@ class DBDrivenTrader:
         # 包括：开仓、止盈、止损、回撤、超时检查
         # V5 历史只保存币本位数据。
         if self.um is None:
-            self.trade_engine.process_tick(ts=pd.to_datetime(open_time), row=row, signal=signal)
+            if execute:
+                self.trade_engine.process_tick(ts=pd.to_datetime(open_time), row=row, signal=signal)
+            else:
+                # 积压历史行不做任何交易处理（不开仓、不拿历史价触发止盈止损平仓），
+                # 上面的 calculate_open_signal 已照常更新滚动均值与价格窗口
+                self.logger.info(
+                    f"积压历史行跳过交易处理 | {open_time} 收盘价={close_price:.2f}"
+                )
         elif signal and signal.action == "open":
             self.um.offer_signal(
                 start=int(pd.to_datetime(open_time, utc=True).value // 1_000_000),
@@ -459,6 +466,18 @@ class DBDrivenTrader:
         self.last_processed_time = str(open_time).replace('T', ' ')[:19]
         self.logger.debug(f"更新 last_processed_time = {self.last_processed_time}")
     
+    def _plan_process_rows(self, new_data: List[Dict]) -> List[tuple]:
+        """规划本批行的处理方式：返回 (row, 是否执行交易) 列表。
+
+        币本位主循环同步处理，挂单未成交等阻塞恢复后可能一次取回多行积压数据。
+        积压历史行不做任何交易处理（不补开仓、不拿历史价触发平仓），只补齐信号滚动窗口；
+        只对最新一行按最新收盘价执行一次完整 process_tick 判断（持仓管理 + 开仓）。
+        U 本位为异步执行器，offer_signal 只保留最新一根候选，保持逐行原样处理。
+        """
+        if self.um is None and len(new_data) > 1:
+            return [(row, False) for row in new_data[:-1]] + [(new_data[-1], True)]
+        return [(row, True) for row in new_data]
+
     def run(self):
         if self.um:
             self.um.start()
@@ -576,8 +595,14 @@ class DBDrivenTrader:
 
                     if new_data:
                         self.logger.info(f"发现 {len(new_data)} 条新数据")
-                        for row in new_data:
-                            self.process_new_data(row)
+                        plan = self._plan_process_rows(new_data)
+                        if self.um is None and len(new_data) > 1:
+                            self.logger.warning(
+                                f"检测到 {len(new_data)} 根积压K线（{new_data[0].get('open_time')} ~ "
+                                f"{new_data[-1].get('open_time')}），历史行跳过，仅对最新一行判断"
+                            )
+                        for row, execute in plan:
+                            self.process_new_data(row, execute=execute)
 
                     # 定时同步余额
                     if self.um is None and self._should_sync_balance():

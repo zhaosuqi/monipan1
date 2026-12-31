@@ -1767,27 +1767,31 @@ class TradeEngine:
                 f"毛盈亏={gross_btc:.8f} {self.display_asset}"
             )
         else:
-            # 回退到本地计算
-            if pos.side == 'long':
-                gross_usd = (
-                    close_price - pos.entry_price
-                ) * (qty_btc / close_price)
+            # 回退到本地估算（币本位反向合约，固定面值 cn USD/张）
+            # 毛盈亏(BTC) = 张数 * cn * (1/entry - 1/close)，做空取反；
+            # 注意 qty_btc * (close-entry)/close 本身就是 BTC 盈亏，不能对 BTC 值再除一次 close_price
+            if close_price and pos.entry_price:
+                gross_btc = (
+                    qty_btc * (close_price - pos.entry_price) / close_price
+                    if pos.side == 'long'
+                    else qty_btc * (pos.entry_price - close_price) / close_price
+                )
             else:
-                gross_usd = (
-                    pos.entry_price - close_price
-                ) * (qty_btc / close_price)
+                gross_btc = 0.0
+            gross_usd = gross_btc * close_price if close_price else 0.0
 
             close_fee_rate = config.TAKER_FEE_RATE
             fee_btc = (
                 (notional_usd * close_fee_rate) / close_price
                 if close_price else 0.0
             )
-            gross_btc = gross_usd / close_price if close_price else 0.0
-
-            if net_btc is None:
-                net_btc = gross_btc - fee_btc
-
+            net_btc = gross_btc - fee_btc
             net_usd = net_btc * close_price if close_price else net_btc
+            self.logger.warning(
+                f"⚠️ 使用本地估算平仓盈亏（未取到交易所成交明细）: "
+                f"毛盈亏={gross_btc:.6f} {self.display_asset} | 手续费={fee_btc:.6f} | "
+                f"净盈亏={net_btc:.6f} {self.display_asset} (${net_usd:.2f})"
+            )
 
         # 更新已实现盈亏（如果尚未在上游处理）
         if net_btc is not None and not pnl_already_applied:
@@ -2362,8 +2366,21 @@ class TradeEngine:
         }
 
         try:
-            trades = self.exchange.get_user_trades(config.SYMBOL, order_id=order_id)
-            if not trades:
+            # COIN-M 的 /dapi/v1/userTrades 不支持 orderId 过滤参数（传了会被忽略或查不到），
+            # 改为按 symbol 拉取最近成交后在本地按 orderId 过滤，并对索引延迟做短重试
+            matched = []
+            for attempt in range(3):
+                trades = self.exchange.get_user_trades(config.SYMBOL, limit=100)
+                if trades:
+                    matched = [
+                        t for t in trades
+                        if str(t.get('orderId', '')) == str(order_id)
+                    ]
+                if matched:
+                    break
+                if attempt < 2:
+                    time.sleep(0.4)
+            if not matched:
                 self.logger.warning(f"⚠️ [成交明细] 订单 {order_id} 无成交记录")
                 return result
 
@@ -2372,7 +2389,7 @@ class TradeEngine:
             commission_asset = None
             trade_ids = []
 
-            for trade in trades:
+            for trade in matched:
                 # 累加手续费
                 commission = float(trade.get('commission', 0) or 0)
                 total_commission += commission

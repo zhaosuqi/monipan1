@@ -58,6 +58,7 @@ class Runtime:
         self.engine = Engine(settings, cfg, api, Ledger(settings.path), self.clock, self.notify)
         self.minute = self.engine.last_bar
         self.tried = None
+        self._last_skip_key = None
 
     def notify(self, msg):
         log.warning("BTCUSDT %s", msg)
@@ -94,7 +95,10 @@ class Runtime:
         if sig and self.tried != sig.start and now >= sig.start + 60000 + self.settings.ttl_ms:
             self.tried = sig.start
             self.expired += 1
-            log.warning("跳过过期信号 %s", sig.start)
+            log.warning(
+                "信号超时作废(不做补单) start=%s age=%sms ttl=%sms flat=%s phase=%s",
+                sig.start, now - sig.start - 60000, self.settings.ttl_ms, e.flat, e.state.get("phase"),
+            )
         if not now or not bar or bar.start != (now // 60000 - 1) * 60000:
             e.timeout()
             return
@@ -135,6 +139,37 @@ class Runtime:
             )
             self.tried = bar.start
             e.try_open_once(signal, bar)
+        else:
+            if not self.warmed.is_set():
+                return
+            reason = self._skip_reason(bar, signal, e)
+            key = (bar.start if bar else 0, reason)
+            if self._last_skip_key != key:
+                self._last_skip_key = key
+                log.info("信号未执行原因: %s | 信号start=%s", reason, signal.start if signal else None)
+
+    def _skip_reason(self, bar, signal, e):
+        """仅用于日志解释 eligible() 未通过的原因，不参与任何交易判断。"""
+        if not e.ready:
+            return "账户未就绪(ready=False)"
+        if not e.flat:
+            return f"有挂单或持仓占位(phase={e.state.get('phase')})，不补单"
+        if not bar:
+            return "无行情bar"
+        if bar.start != (self.clock.now_ms() // 60000 - 1) * 60000:
+            return "行情bar非最新收盘分钟"
+        if signal is None:
+            return "无候选信号(策略未给出开仓信号)"
+        if e.blocked == bar.start:
+            return "本分钟处于平仓/交易封禁分钟(blocked)，等下一分钟新信号"
+        if self.tried == bar.start:
+            return "本分钟已尝试过(tried)"
+        if bar.start != signal.start:
+            return "候选信号非最新收盘分钟，不补历史单，等下一分钟新信号"
+        age = self.clock.now_ms() - (bar.start + 60000)
+        if not (0 <= age < self.settings.ttl_ms):
+            return f"信号超TTL(age={age}ms, ttl={self.settings.ttl_ms}ms)，不补单"
+        return "本分钟风控未完成(risk_done=False)"
 
     def run_market(self):
         while not self.stopped.is_set():
@@ -207,15 +242,36 @@ class Runtime:
         from interaction_module.feishu_bot import FeishuBot
 
         bot = FeishuBot()
+        # 启动自检：配置缺失/未启用必须打到 journald 可见的 ERROR 级，不能只在 DEBUG 静默跳过
+        if not bot.enabled or not bot.webhooks:
+            log.error(
+                "U本位飞书通知不可用：enabled=%s, 已配置webhook数=%d。"
+                "请在 systemd 加载的 .env.usdm 中设置 FEISHU_ENABLED=1 和 FEISHU_WEBHOOK 后重启服务",
+                bot.enabled, len(bot.webhooks),
+            )
+        else:
+            log.info("U本位飞书通知自检通过：push_freq=%s, webhook数=%d", bot.push_freq, len(bot.webhooks))
+
         while not self.stopped.is_set():
             try:
                 msg = self.notices.get(timeout=1)
             except queue.Empty:
                 continue
+            sent = False
             try:
-                bot.send_usdm_notice(self.settings.mode, msg)
-            except Exception:
-                log.error("交易告警发送失败")
+                sent = bool(bot.send_usdm_notice(self.settings.mode, msg))
+            except Exception as exc:
+                log.error("交易告警发送异常: %s", exc)
+            if not sent:
+                log.error("交易告警飞书未发送成功，2 秒后重试一次: %s", msg[:120])
+                self.stopped.wait(2)
+                if self.stopped.is_set():
+                    return
+                try:
+                    if not bot.send_usdm_notice(self.settings.mode, msg):
+                        log.error("交易告警重试仍失败，本条放弃（详见 feishu 日志）: %s", msg[:200])
+                except Exception as exc:
+                    log.error("交易告警重试异常: %s", exc)
 
     def start(self):
         tasks = [self.run_orders, self.run_market]

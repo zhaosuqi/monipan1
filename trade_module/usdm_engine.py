@@ -363,11 +363,21 @@ class Engine:
             return
         opening = s["orders"][0]
         filled = number(opening.get("filled", 0))
+        unfilled_cancel = False
         if self.active("open") and (
             now >= s["deadline"] or s.get("exit") or (not pos and s.get("entry_ms"))
         ):
             self.cancel(opening)
-            return
+            if self.active("open"):
+                return
+            # 撤单当轮立即收尾回到 CLOSED，不额外等待下一轮 reconcile；
+            # 重查撤单后的挂单与持仓，避免按撤单前的旧快照收尾
+            pending = self.api.pending()
+            pos = self.api.position()
+            filled = number(opening.get("filled", 0))
+            unfilled_cancel = not pos and filled == 0 and not s.get("entry_ms")
+            clock_txt = time.strftime("%H:%M:%S", time.gmtime(now / 1000))
+            self.notify(f"开仓挂单已撤销({clock_txt} UTC)，后续仅按最新信号判断，不补单")
         if not pos:
             if self.active("open"):
                 return
@@ -387,7 +397,9 @@ class Engine:
                         else "external"
                     )
                 )
-            self.blocked = now // 60000 * 60000 - 60000
+            # 仅成交/平仓收尾封禁当前分钟；未成交挂单撤单不封禁，撤单后即可按最新信号判断
+            if not unfilled_cancel:
+                self.blocked = now // 60000 * 60000 - 60000
             s.update(phase="CLOSED", closed_ms=now, blocked=self.blocked)
             self.save()
             # 预挂止盈/交易所硬止损成交导致无仓时也要发平仓通知；持久化标记保证重启不重发
@@ -395,6 +407,8 @@ class Engine:
                 s["close_notified"] = True
                 self.save()
                 self._notify_position_closed(s.get("exit") or "external")
+            # 收尾后账户干净则当轮恢复 ready；同分钟仍受 self.blocked 封禁保护，不会立即追单
+            self.ready = not self.api.pending() and self.api.position() is None
             return
         side, qty, avg = pos
         closed = sum(
@@ -416,6 +430,15 @@ class Engine:
             self.exit("stop_loss")
             return
         self.protect()
+        if not s.get("open_notified"):
+            # 持久化标记保证重启不重发；放在 protect() 之后确保保护止损已生效再报喜
+            s["open_notified"] = True
+            self.save()
+            side_cn = "做多" if s.get("side") == "long" else "做空"
+            self.notify(
+                f"开仓成交确认 {side_cn} 数量 {s.get('qty')} BTC，"
+                f"成交均价 {s.get('avg', '?')} USDT，保护止损已生效"
+            )
         if qty * avg > self.settings.cap:
             self.notify("持仓名义金额超过设定上限，请核对")
         if not s.get("exit"):
