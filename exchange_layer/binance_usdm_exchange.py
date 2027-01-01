@@ -1,6 +1,9 @@
-"""BTCUSDT execution only. Failed requests propagate, including ambiguous writes."""
+"""BTCUSDT execution only. Failed write requests propagate, including ambiguous writes."""
+import time
 from decimal import Decimal as D
 from binance.exceptions import BinanceAPIException
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # exchange_layer/binance_usdm_exchange.py
 from binance.client import Client
@@ -12,8 +15,24 @@ def make_client(key, secret, testnet):
         api_secret=secret,
         testnet=testnet,
         ping=False,
-        requests_params={"timeout": (2, 3)},
+        requests_params={"timeout": (3, 6)},
     )
+    # 只对幂等 GET 查询做有限重试；POST/DELETE 下单撤单绝不重发，超时仍抛给上层按 clientOrderId 对账。
+    # 429 不在这里重试，保留 Retry-After 交给上层 backoff 处理；5xx 重试耗尽后不包装异常。
+    retry = Retry(
+        total=3,
+        connect=2,
+        read=1,
+        status=2,
+        allowed_methods=frozenset(["GET"]),
+        status_forcelist=(500, 502, 503, 504),
+        backoff_factor=0.3,
+        raise_on_status=False,
+        respect_retry_after_header=False,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    client.session.mount("https://", adapter)
+    client.session.mount("http://", adapter)
     if testnet:
         client.FUTURES_TESTNET_URL = "https://demo-fapi.binance.com/fapi"
     return client
@@ -97,15 +116,21 @@ class Exchange:
     def __init__(self, client):
         self.client = client
         self.hedge = False
+        self._static_check_ts = None
 
     def account(self, leverage):
+        # 多资产模式与杠杆属静态账户配置，60 秒内复用检查结果；检查失败不缓存，每次都重查。
+        # 持仓方向模式 mode() 与余额 balance() 每次实时查询。
         c = self.client
-        if boolean(c.futures_get_multi_assets_mode()["multiAssetsMargin"]):
-            raise ValueError("不支持多资产保证金")
+        now = time.monotonic()
+        if self._static_check_ts is None or now - self._static_check_ts >= 60:
+            if boolean(c.futures_get_multi_assets_mode()["multiAssetsMargin"]):
+                raise ValueError("不支持多资产保证金")
+            info = next(s for s in c.futures_symbol_config(symbol=SYMBOL) if s["symbol"] == SYMBOL)
+            if number(info["leverage"]) != number(leverage):
+                raise ValueError("交易所杠杆与配置不一致")
+            self._static_check_ts = now
         self.hedge = self.mode()
-        info = next(s for s in c.futures_symbol_config(symbol=SYMBOL) if s["symbol"] == SYMBOL)
-        if number(info["leverage"]) != number(leverage):
-            raise ValueError("交易所杠杆与配置不一致")
         return self.balance()
 
     def mode(self):

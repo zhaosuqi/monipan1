@@ -29,6 +29,7 @@ class Engine:
         self.due = 0
         self.last_ok = 0
         self.filters = {}
+        self.filters_ts = None
         self.next_balance = 0
         self.blocked = self.state.get("blocked")
         self.shadow = settings.mode == "shadow"
@@ -109,12 +110,19 @@ class Engine:
             if o["status"] not in TERMINAL:
                 raise ValueError("撤单尚未确认")
 
+    def _ensure_filters(self):
+        # exchangeInfo 含全市场合约，避免每次开仓尝试都拉取；10 分钟刷新一次
+        now = time.monotonic()
+        if self.filters_ts is None or not self.filters or now - self.filters_ts > 600:
+            self.filters = rules(self.api if self.shadow else self.api.client)
+            self.filters_ts = now
+
     def refresh_rules(self):
         if self.shadow:
             return
         self.wallet, self.available = self.api.account(self.cfg.LEVERAGE)
         self.next_balance = time.monotonic() + 60
-        self.filters = rules(self.api.client)
+        self._ensure_filters()
 
     def price(self, p, up):
         f = self.filters["PRICE_FILTER"]
@@ -132,24 +140,36 @@ class Engine:
         if signal.start != bar.start or not self.flat or self.blocked == bar.start:
             return
 
+        def age_ms():
+            return self.clock.now_ms() - bar.start - 60000
+
         def current():
             return (
                 not self.settings.path.with_suffix(".pause").exists()
-                and 0 <= self.clock.now_ms() - bar.start - 60000 < self.settings.ttl_ms
+                and 0 <= age_ms() < self.settings.ttl_ms
             )
 
         if not current():
+            log.info(
+                "放弃开仓(进入前): 暂停标记=%s age=%sms ttl=%sms",
+                self.settings.path.with_suffix(".pause").exists(),
+                age_ms(), self.settings.ttl_ms,
+            )
             return
         mode = cfg.OPEN_TAKER_OR_MAKER.upper()
         if mode not in ("TAKER", "MAKER"):
             raise ValueError("未知开仓模式")
         maker = mode == "MAKER"
         if self.shadow:
-            self.filters = rules(self.api)
+            self._ensure_filters()
         else:
             self.refresh_rules()
             self.reconcile()
             if not self.ready or not self.flat:
+                log.info(
+                    "放弃开仓(对账后未就绪): ready=%s flat=%s phase=%s age=%sms",
+                    self.ready, self.flat, self.state.get("phase"), age_ms(),
+                )
                 return
         limit = None
         if maker:
@@ -195,12 +215,24 @@ class Engine:
             number(lot["maxQty"]),
             number(self.filters["MIN_NOTIONAL"]["notional"]),
         )
-        if not qty or not current():
+        if not qty:
+            log.info(
+                "放弃开仓(数量为0/低于最小下单量): budget=%s available=%s wallet=%s cap=%s",
+                budget, self.available, self.wallet, self.settings.cap,
+            )
             return
-        if self.api.position() is not None or self.api.pending() or not current():
+        if not current():
+            log.info("放弃开仓(计算后超TTL或暂停): age=%sms ttl=%sms", age_ms(), self.settings.ttl_ms)
+            return
+        if self.api.position() is not None or self.api.pending():
+            log.warning("放弃开仓(下单前发现外部持仓或挂单)")
+            return
+        if not current():
+            log.info("放弃开仓(复核后超TTL或暂停): age=%sms ttl=%sms", age_ms(), self.settings.ttl_ms)
             return
         cid = self.ledger.claim_entry(signal, bar, qty, limit)
         if not cid:
+            log.info("放弃开仓(账本去重拒绝 claim_entry 返回空)")
             return
         params = dict(
             symbol=SYMBOL,
@@ -230,6 +262,7 @@ class Engine:
         )
         self.blocked = bar.start
         if not current():
+            log.info("放弃开仓(发单前最后一刻超TTL或暂停): age=%sms ttl=%sms", age_ms(), self.settings.ttl_ms)
             self.state["phase"] = "CLOSED"
             self.save()
             return
@@ -340,7 +373,7 @@ class Engine:
             return
         if not self.filters:
             # Existing positions still require protection if leverage changed.
-            self.filters = rules(self.api.client)
+            self._ensure_filters()
             self.api.hedge = self.state.get("hedge", self.api.hedge)
             if hasattr(self.api, "mode"):
                 self.api.hedge = self.api.mode()

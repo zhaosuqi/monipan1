@@ -1,8 +1,10 @@
 """Two input streams, a single execution owner, no historical entry replay."""
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass
+from requests.exceptions import RequestException
 from core.execution_settings import Settings
 from core.usdm_ledger import Ledger
 from exchange_layer.binance_usdm_exchange import make_client, number
@@ -58,6 +60,9 @@ class Runtime:
         self.threads = []
         self.last_alert = {}
         self.last_health = 0
+        self._order_fail_count = 0
+        self._order_fail_since = None
+        self._order_alerted = False
         self.last_signal_ms = 0
         self.last_bar_ms = 0
         self.expired = 0
@@ -195,10 +200,26 @@ class Runtime:
             try:
                 delay = self.feed.poll()
             except Exception as exc:
-                log.warning("BTCUSDT 分钟行情失败 %s", type(exc).__name__)
+                log.warning("BTCUSDT 分钟行情失败 %s", self._format_error(exc))
                 delay = self.backoff(exc, self.feed.retry)
                 self.feed.retry = min(4, self.feed.retry * 2)
             self.stopped.wait(delay)
+
+    @staticmethod
+    def _format_error(exc):
+        text = f"{type(exc).__name__}: {exc}"
+        # MaxRetryError 等异常文本会带完整请求 URL（含签名参数），入库与推送前脱敏
+        text = re.sub(r"(signature=)[0-9A-Za-z]+", r"\1***", text)
+        text = " ".join(text.split())
+        return text[:200]
+
+    def _reset_order_fails(self):
+        alerted = self._order_alerted
+        fail_since = self._order_fail_since
+        self._order_fail_count = 0
+        self._order_fail_since = None
+        self._order_alerted = False
+        return alerted, fail_since
 
     @staticmethod
     def backoff(exc, default):
@@ -211,6 +232,12 @@ class Runtime:
         while not self.stopped.is_set():
             try:
                 self.advance()
+                if self._order_fail_count:
+                    alerted, fail_since = self._reset_order_fails()
+                    self.last_health = 0  # 立即刷新 health 快照清空 reason
+                    if alerted:
+                        duration = time.monotonic() - (fail_since or time.monotonic())
+                        self.notify(f"执行巡检已恢复，持续异常约 {int(duration)} 秒后恢复")
                 if time.monotonic() - self.last_health >= 5:
                     bar = self.bar
                     balance = None
@@ -246,16 +273,40 @@ class Runtime:
                 self.wake.clear()
             except Exception as exc:
                 e.ready = False
-                e.error = type(exc).__name__ + (f" {exc}" if type(exc) is ValueError else "")
-                self.notify("暂停新开，执行巡检异常 " + e.error)
+                e.error = self._format_error(exc)
                 e.due = 0
+                is_network = isinstance(exc, (RequestException, TimeoutError))
+                now = time.monotonic()
+                if is_network:
+                    if self._order_fail_since is None:
+                        self._order_fail_since = now
+                    self._order_fail_count += 1
+                    fail_duration = now - self._order_fail_since
+                    log.warning(
+                        "BTCUSDT 执行巡检网络异常(第%s次, 持续%.1fs): %s",
+                        self._order_fail_count, fail_duration, e.error,
+                    )
+                    # 瞬时网络抖动先本地退避重试；连续 3 次或持续 15s 未恢复才推一次飞书
+                    if not self._order_alerted and (
+                        self._order_fail_count >= 3 or fail_duration >= 15
+                    ):
+                        self._order_alerted = True
+                        self.notify("暂停新开，执行巡检异常 " + e.error)
+                else:
+                    self._reset_order_fails()
+                    log.error("BTCUSDT 执行巡检业务异常: %s", e.error, exc_info=True)
+                    self.notify("暂停新开，执行巡检异常 " + e.error)
                 try:
                     previous = e.ledger.get("health")
                     previous.update(reason=e.error, heartbeat=int(time.time() * 1000))
                     e.ledger.put("health", previous)
                 except Exception:
                     log.error("账本健康状态写入失败")
-                self.stopped.wait(self.backoff(exc, 2))
+                delay = self.backoff(exc, 2)
+                if is_network and delay == 2 and self._order_fail_count > 3:
+                    # 无 Retry-After 的持续性网络故障渐进退避到 10s，避免刷日志/空转
+                    delay = min(10.0, 2.0 * (self._order_fail_count - 2))
+                self.stopped.wait(delay)
 
     def run_daily_report(self):
         """定时发送 U 本位日报/保活心跳（独立后台线程，不影响交易执行）。"""
