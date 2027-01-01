@@ -78,6 +78,139 @@ class FeishuBot:
             return False
         return self.send_message(f"[{mode}] BTCUSDT · USDT 保证金\n{message}", category="alert")
 
+    def send_usdm_daily_report(self, report: dict, mode: str = "live", runtime: dict = None) -> bool:
+        """发送 U 本位定时日报（兼保活心跳：无成交也发送，携带运行自检状态）。
+
+        category 取 trade_report / no_trade，低频推送模式下均放行。
+        """
+        runtime = runtime or {}
+        count = int(report.get('count', 0) or 0)
+        category = 'trade_report' if count else 'no_trade'
+        if not self._should_push(category):
+            return False
+
+        mode_cn = {'live': '实盘', 'testnet': '测试网', 'shadow': '影子'}.get(mode, str(mode))
+        net = float(report.get('net_usdt', 0.0) or 0.0)
+        gross = float(report.get('gross_usdt', 0.0) or 0.0)
+        fee = float(report.get('fee_usdt', 0.0) or 0.0)
+        funding = float(report.get('funding_usdt', 0.0) or 0.0)
+
+        if count == 0:
+            title = f"📊 U本位24小时日报 · 无交易心跳 💤 [{mode_cn}]"
+            template = "blue"
+        else:
+            if net > 0:
+                pnl_icon, template = "盈利 ✅", "green"
+            elif net < 0:
+                pnl_icon, template = "亏损 ❌", "red"
+            else:
+                pnl_icon, template = "平手 ➖", "blue"
+            title = f"📊 U本位24小时日报 · {pnl_icon} [{mode_cn}]"
+
+        win = int(report.get('win_count', 0) or 0)
+        loss = int(report.get('loss_count', 0) or 0)
+        win_rate = f"{win / count * 100:.1f}%" if count else "-"
+
+        def md_field(label, value):
+            return {"is_short": True, "text": {"tag": "lark_md", "content": f"**{label}**\n{value}"}}
+
+        def md_div(content):
+            return {"tag": "div", "text": {"tag": "lark_md", "content": content}}
+
+        elements = [
+            {
+                "tag": "div",
+                "fields": [
+                    md_field("统计区间(北京)", report.get('window_range_text', '-')),
+                    md_field("平仓笔数 / 胜率", f"{count} 笔 ({win}胜/{loss}负) · {win_rate}"),
+                    md_field("区间净盈亏", f"{net:+.2f} USDT"),
+                    md_field("毛盈亏 / 手续费", f"{gross:+.2f} / -{fee:.2f} USDT"),
+                    md_field("资金费(收入+/支出-)", f"{funding:+.4f} USDT"),
+                    md_field("净盈亏口径", "毛盈亏-手续费(资金费另计)"),
+                ],
+            },
+            {"tag": "hr"},
+        ]
+
+        bal = runtime.get('balance') or {}
+        wallet = f"{float(bal['total_wallet_balance']):.2f} USDT" if bal.get('total_wallet_balance') is not None else "-"
+        avail = f"{float(bal['available_balance']):.2f} USDT" if bal.get('available_balance') is not None else "-"
+        unr = f"{float(bal['unrealized_pnl']):+.2f} USDT" if bal.get('unrealized_pnl') is not None else "-"
+        position_txt = runtime.get('position_text') or "空仓"
+        elements.append(md_div(
+            "**账户与当前持仓**\n"
+            f"钱包余额: {wallet} ｜ 可用保证金: {avail}\n"
+            f"未实现盈亏: {unr} ｜ 最新价: {runtime.get('price') or '-'} USDT\n"
+            f"持仓/阶段: {position_txt} ({runtime.get('phase', 'CLOSED')})"
+        ))
+        elements.append({"tag": "hr"})
+
+        now_ms = int(report.get('window_end_ms') or 0)
+        hb = runtime.get('heartbeat')
+        if hb:
+            hb_lag = (now_ms - int(hb)) / 1000 if now_ms else 0
+            hb_txt = f"{'✅' if 0 <= hb_lag <= 15 else '⚠️ 异常'} ({hb_lag:.0f}s 前更新)"
+        else:
+            hb_txt = "⚠️ 暂无账本心跳记录"
+        rec = runtime.get('reconciled')
+        rec_txt = f"{max(0, now_ms - int(rec)) / 1000:.0f}s 前" if rec and now_ms else "-"
+        bar_delay = runtime.get('bar_delay_ms')
+        sig_delay = runtime.get('signal_delay_ms')
+        ready_txt = "✅ 就绪" if runtime.get('ready') else "⚠️ 未就绪"
+        warm_txt = "✅ 已预热" if runtime.get('warmed') else "⚠️ 预热中"
+        pause_txt = "⏸ 已暂停开仓" if runtime.get('paused') else "正常开仓"
+        elements.append(md_div(
+            "**保活自检（服务运行中）**\n"
+            f"账本心跳: {hb_txt} ｜ 最近对账: {rec_txt}\n"
+            f"账户就绪: {ready_txt} ｜ 信号预热: {warm_txt} ｜ 开仓状态: {pause_txt}\n"
+            f"行情延迟: {bar_delay if bar_delay is not None else '-'}ms ｜ "
+            f"信号延迟: {sig_delay if sig_delay is not None else '-'}ms ｜ "
+            f"累计超时作废信号: {runtime.get('expired', 0)}"
+        ))
+
+        reason = (runtime.get('reason') or '').strip()
+        if reason:
+            elements.append(md_div(f"**⚠️ 异常提示**\n{reason[:500]}"))
+        other_fees = report.get('other_fees') or {}
+        if other_fees:
+            fees_str = ", ".join(f"{k}: {v:.8f}" for k, v in other_fees.items())
+            elements.append(md_div(f"另有未折算手续费（非USDT）：{fees_str}"))
+
+        trades = report.get('trades') or []
+        if trades:
+            lines = []
+            for i, t in enumerate(trades, 1):
+                side_cn = "多" if t.get('side') == 'long' else "空"
+                lines.append(
+                    f"{i}. {t.get('exit_time', '-')} | {side_cn} | "
+                    f"{t.get('entry_price', 0):.1f}→{t.get('exit_price', 0):.1f} | "
+                    f"{t.get('net_pnl', 0):+.2f}U | 费{t.get('fee', 0):.2f} | {t.get('reason', '')}"
+                )
+            if report.get('omitted'):
+                lines.append(f"... 其余 {report['omitted']} 笔已计入上方汇总，不再逐条展示")
+            elements.append({"tag": "hr"})
+            elements.append(md_div(
+                f"**平仓明细（展示最近 {len(trades)} 条）**\n```\n" + "\n".join(lines) + "\n```"
+            ))
+        else:
+            elements.append({"tag": "hr"})
+            elements.append(md_div("💤 **本统计区间内无已平仓交易**，系统持续在线监控中。"))
+
+        elements.append({"tag": "hr"})
+        elements.append({
+            "tag": "div",
+            "fields": [
+                md_field("报告时间(北京)", report.get('report_time_text') or self._get_now_str()),
+                md_field("市场 / 标的", "BTCUSDT 永续 (U本位)"),
+            ],
+        })
+
+        body = {
+            "header": {"title": {"content": title, "tag": "plain_text"}, "template": template},
+            "elements": elements,
+        }
+        return self._send_rich_card(body)
+
     def send_message(self, message: str, category: str = 'message') -> bool:
         """发送普通文本消息
 

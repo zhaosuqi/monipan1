@@ -94,6 +94,15 @@ sudo systemctl start db-driven-trading.service
 
 账本按环境与账户隔离：`data/usdm_<mode>_<account_id>.sqlite3`，切换不会覆盖币本位库。
 
+## 24小时日报（保活心跳）
+
+U 本位执行进程内置独立的日报线程（不影响 `run_orders` 交易执行），由 `TRADE_HISTORY_REPORT_INTERVAL` 控制（分钟，默认 `1440`，设 `0` 关闭）：
+
+- 到点必发：即使周期内没有任何平仓交易，也会发送“无交易心跳”卡片，附带钱包/可用保证金、当前持仓与保护状态、账本心跳新鲜度、最近对账时间、行情/信号延迟、暂停开仓开关与异常原因。推送类别为 `trade_report` / `no_trade`，低频推送（`FEISHU_PUSH_FREQ=low`）下也会送达。
+- 盈亏口径：统计窗口内已平仓仓位，口径与单笔平仓通知一致（毛盈亏按平仓单成交汇总，净盈亏为毛盈亏减 USDT 手续费；资金费单列；非 USDT 手续费单独提示）。明细最多展示 `TRADE_HISTORY_REPORT_COUNT` 条，汇总覆盖全部窗口内平仓。
+- 重启与失败处理：上次发送时间持久化在账本 `checkpoints` 表。重启后未到原定发送点不重发；停机跨过发送点时恢复后补发一次；发送失败不更新时间戳，5 分钟后自动重试。首次上线启动约 30 秒后发送第一张日报以验证飞书链路。
+- 改完 `.env.usdm` 后需重启 `db-driven-trading-usdm.service`（或 `-live`）生效。
+
 ## 配置参考
 
 | 变量 | 默认 | 说明 |
@@ -107,5 +116,7 @@ sudo systemctl start db-driven-trading.service
 | `UM_TP_SL_BASE` | `FILL_AVG` | `FILL_AVG` 或 `KLINE_CLOSE` |
 | `UM_ENTRY_TTL_SECONDS` | `10` | 开仓时效，必须小于 60 |
 | `UM_MAX_NOTIONAL_USDT` | - | 名义上限（已含杠杆），testnet/live 必填正数 |
+| `TRADE_HISTORY_REPORT_INTERVAL` | `1440` | 日报/保活心跳间隔（分钟），`0` 关闭 |
+| `TRADE_HISTORY_REPORT_COUNT` | `10` | 日报平仓明细最多展示条数 |
 
 以上变量均在启动时冻结，不参与热更新；V5 策略参数仍走原有热更新通道。

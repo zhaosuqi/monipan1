@@ -16,6 +16,17 @@ from core.logger import get_logger
 log = get_logger(__name__)
 
 
+def _env_int(env, key, default):
+    raw = env.get(key)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        log.warning("环境变量 %s=%r 非法，使用默认值 %s", key, raw, default)
+        return default
+
+
 @dataclass(frozen=True)
 class Candidate:
     start: int
@@ -59,6 +70,13 @@ class Runtime:
         self.minute = self.engine.last_bar
         self.tried = None
         self._last_skip_key = None
+        # 24 小时交易日报 / 保活心跳：默认 1440 分钟，设 0 关闭
+        self.report_interval_ms = max(
+            0, _env_int(env, "TRADE_HISTORY_REPORT_INTERVAL", 1440)
+        ) * 60000
+        self.report_count = max(1, _env_int(env, "TRADE_HISTORY_REPORT_COUNT", 10))
+        self.report_startup_delay_sec = 30.0
+        self._last_report_sent_ms = 0
 
     def notify(self, msg):
         log.warning("BTCUSDT %s", msg)
@@ -239,6 +257,110 @@ class Runtime:
                     log.error("账本健康状态写入失败")
                 self.stopped.wait(self.backoff(exc, 2))
 
+    def run_daily_report(self):
+        """定时发送 U 本位日报/保活心跳（独立后台线程，不影响交易执行）。"""
+        from core.usdm_report import REPORT_CHECKPOINT, load_checkpoint
+
+        startup_delay = min(self.report_startup_delay_sec, max(1.0, self.report_interval_ms / 1000))
+        if startup_delay > 0:
+            self.stopped.wait(startup_delay)
+        while not self.stopped.is_set():
+            # 用系统时间而非 ExchangeClock（未校时前 now_ms()=0，不能用于周期调度）
+            now_ms = int(time.time() * 1000)
+            try:
+                saved = load_checkpoint(self.settings.path, REPORT_CHECKPOINT) or {}
+                last_sent = max(int(saved.get("last_sent_ms") or 0), self._last_report_sent_ms)
+            except Exception as exc:
+                log.warning("读取日报发送记录失败: %s", exc)
+                last_sent = self._last_report_sent_ms
+
+            due_ms = last_sent + self.report_interval_ms if last_sent else 0
+            if last_sent and now_ms < due_ms:
+                self.stopped.wait(max(0.1, (due_ms - now_ms) / 1000))
+                continue
+
+            if self._send_daily_report_once(now_ms, last_sent):
+                # 成功后直接睡到下一个发送点，不回环紧转（即使时钟回拨或外部改动也无忙等）
+                next_due = (now_ms + self.report_interval_ms) / 1000
+                wait_sec = max(0.1, next_due - time.time())
+                self.stopped.wait(wait_sec)
+                continue
+            retry_sec = min(300.0, max(5.0, self.report_interval_ms / 2000))
+            log.warning("U本位日报发送未成功，将于 %.0f 秒后重试", retry_sec)
+            self.stopped.wait(retry_sec)
+
+    def _send_daily_report_once(self, now_ms, last_sent=0, bot=None):
+        from core.usdm_report import (
+            HEALTH_CHECKPOINT,
+            REPORT_CHECKPOINT,
+            build_daily_report,
+            load_checkpoint,
+            save_checkpoint,
+        )
+
+        try:
+            e = self.engine
+            s = e.state or {}
+            max_span = max(self.report_interval_ms * 2, 3600000)
+            if last_sent and 0 < now_ms - last_sent <= max_span:
+                window_start = last_sent
+            else:
+                window_start = now_ms - max(self.report_interval_ms, 60000)
+
+            data = build_daily_report(
+                self.settings.path, window_start, now_ms, self.report_count
+            )
+            health = load_checkpoint(self.settings.path, HEALTH_CHECKPOINT) or {}
+
+            if e.flat:
+                pos_txt = "无持仓"
+            else:
+                side_cn = "多仓" if s.get("side") == "long" else "空仓"
+                pos_txt = f"{side_cn} {s.get('qty', '-')} BTC @ 均价 {s.get('avg', '-')}"
+                try:
+                    if e.active("sl"):
+                        pos_txt += "（保护止损已挂）"
+                except Exception:
+                    pass
+
+            runtime_info = dict(
+                balance=health.get("balance"),
+                price=str(self.bar.close) if self.bar is not None else health.get("price"),
+                phase=s.get("phase", "CLOSED"),
+                position_text=pos_txt,
+                ready=bool(getattr(e, "ready", False)),
+                warmed=self.warmed.is_set(),
+                paused=self.settings.path.with_suffix(".pause").exists(),
+                expired=self.expired,
+                bar_delay_ms=health.get("bar_delay_ms"),
+                signal_delay_ms=health.get("signal_delay_ms"),
+                reconciled=health.get("reconciled"),
+                heartbeat=health.get("heartbeat"),
+                reason=health.get("reason") or "",
+            )
+
+            if bot is None:
+                from interaction_module.feishu_bot import FeishuBot
+
+                bot = FeishuBot()
+
+            sent = bool(bot.send_usdm_daily_report(data, self.settings.mode, runtime_info))
+            if not sent:
+                log.error("U本位日报飞书推送返回失败（详细原因见 feishu 日志）")
+                return False
+
+            self._last_report_sent_ms = now_ms
+            try:
+                save_checkpoint(self.settings.path, REPORT_CHECKPOINT, {"last_sent_ms": now_ms})
+            except Exception as exc:
+                log.warning("日报已发送，但持久化发送时间失败（本进程内仍按已发处理）: %s", exc)
+            log.info("U本位24小时日报已发送（区间平仓 %s 笔）", data.get("count"))
+            return True
+        except Exception as exc:
+            self.last_report_error = f"{type(exc).__name__}: {exc}"
+            log.error("U本位日报生成/发送异常: %s", self.last_report_error)
+            return False
+
     def run_notifications(self):
         from interaction_module.feishu_bot import FeishuBot
 
@@ -278,6 +400,8 @@ class Runtime:
         tasks = [self.run_orders, self.run_market]
         if self.settings.mode != "shadow":
             tasks.append(self.run_notifications)
+        if self.report_interval_ms > 0:
+            tasks.append(self.run_daily_report)
         for task in tasks:
             t = threading.Thread(target=task, daemon=True)
             self.threads.append(t)
